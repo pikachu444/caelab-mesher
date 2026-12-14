@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+project(medial_distance LANGUAGES CXX)
+# Standalone because the main reconstruction library does not require OCCT.
+find_package(OpenCASCADE REQUIRED COMPONENTS FoundationClasses ModelingData ModelingAlgorithms)
+add_library(medial_distance SHARED medial_distance.cpp)
+target_compile_features(medial_distance PRIVATE cxx_std_17)
+target_include_directories(medial_distance PRIVATE ${OpenCASCADE_INCLUDE_DIR} ${CMAKE_CURRENT_LIST_DIR}/../include)
+if(CAELAB_MESHER_VERSION)
+  target_compile_definitions(medial_distance PRIVATE CAELAB_MESHER_VERSION="${CAELAB_MESHER_VERSION}")
+endif()
+target_link_directories(medial_distance PRIVATE ${OpenCASCADE_LIBRARY_DIR})
+target_link_libraries(medial_distance PRIVATE TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
+set_target_properties(medial_distance PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)

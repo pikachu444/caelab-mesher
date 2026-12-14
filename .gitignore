@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
@@ -10,3 +10,4 @@ dist/
 *.dll
 *.dylib
 cmake-build-*/
+native/build/

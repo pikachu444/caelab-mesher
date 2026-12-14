@@ -1,0 +1,118 @@
+name: mesher-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesher-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  linux:
+    name: linux / python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: System libraries for the Gmsh wheel
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglu1-mesa libxrender1 libxcursor1 libxft2 libxinerama1 libxi6 libgl1
+      - name: Build native kernels
+        run: python tools/build_native.py
+      - name: Clean Qt-free install
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install .
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/bin/caelab-mesher" --version
+          "$RUNNER_TEMP/clean/bin/python" -I "$GITHUB_WORKSPACE/tools/check_clean_install.py"
+          if "$RUNNER_TEMP/clean/bin/pip" list | grep -iE '^(pyside|pyqt|caelab-prep)'; then exit 1; fi
+      - name: Dependency boundaries and forbidden markers
+        run: |
+          "$RUNNER_TEMP/clean/bin/pip" install pytest
+          "$RUNNER_TEMP/clean/bin/python" -m pytest -q tests/test_dependency_boundaries.py tests/test_forbidden_markers.py
+      - name: Unit and Gmsh integration tests
+        env:
+          CAELAB_MESHER_NATIVE_LIBRARY: ${{ github.workspace }}/native/build/reconstruction/libcaelab_mesher_kernels.so
+        run: "$RUNNER_TEMP/clean/bin/python" -m pytest -q -ra -m "not netgen"
+
+  netgen:
+    name: linux / netgen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: System libraries for the SDK wheels
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglu1-mesa libxrender1 libxcursor1 libxft2 libxinerama1 libxi6 libgl1 libxmu6
+      - name: Install with the Netgen extra
+        run: |
+          python -m venv "$RUNNER_TEMP/ng"
+          "$RUNNER_TEMP/ng/bin/pip" install ".[netgen,test]"
+          "$RUNNER_TEMP/ng/bin/caelab-mesher" --version
+      - name: Netgen CAD meshing tests
+        env:
+          CAELAB_NETGEN_PYTHON: ${{ runner.temp }}/ng/bin/python
+        run: "$RUNNER_TEMP/ng/bin/python" -m pytest -q -ra tests/test_integration_netgen.py tests/test_cli_and_cad_helpers.py
+
+  occt-tools:
+    name: linux / OCCT tools
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Open CASCADE development packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev libocct-data-exchange-dev
+      - name: Build kernels, OCCT tools and medial library
+        run: python tools/build_native.py --occt
+      - name: Native --version
+        run: |
+          for tool in occt_volume precise_brep radial_bounds; do native/build/assembly/$tool --version; done
+          python - <<'PY'
+          import ctypes, glob
+          lib = ctypes.CDLL(glob.glob("native/build/medial/*medial_distance*")[0])
+          lib.medial_distance_version.restype = ctypes.c_char_p
+          print("medial_distance", lib.medial_distance_version().decode())
+          PY
+
+  windows:
+    name: windows / python 3.12
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native kernels
+        run: python tools/build_native.py
+      - name: Clean Qt-free install
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/Scripts/pip" install ".[test]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/Scripts/caelab-mesher" --version
+          "$RUNNER_TEMP/clean/Scripts/python" -I "$GITHUB_WORKSPACE/tools/check_clean_install.py"
+      - name: Tests
+        shell: bash
+        env:
+          CAELAB_MESHER_NATIVE_LIBRARY: ${{ github.workspace }}\native\build\reconstruction\Release\caelab_mesher_kernels.dll
+        run: "$RUNNER_TEMP/clean/Scripts/python" -m pytest -q -ra -m "not netgen"

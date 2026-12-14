@@ -1,0 +1,13 @@
+# Optional Open CASCADE command-line helpers used by the assembly workers.
+foreach(tool occt_volume precise_brep radial_bounds)
+  add_executable(${tool} ${tool}.cpp)
+  target_compile_features(${tool} PRIVATE cxx_std_17)
+  target_include_directories(${tool} PRIVATE ${OpenCASCADE_INCLUDE_DIR} ${CAELAB_MESHER_INCLUDE})
+  target_compile_definitions(${tool} PRIVATE CAELAB_MESHER_VERSION="${CAELAB_MESHER_VERSION}")
+  target_link_directories(${tool} PRIVATE ${OpenCASCADE_LIBRARY_DIR})
+  target_link_libraries(${tool} PRIVATE TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(${tool} PROPERTIES BUILD_RPATH "${OpenCASCADE_LIBRARY_DIR}")
+  endif()
+  install(TARGETS ${tool} RUNTIME DESTINATION bin)
+endforeach()

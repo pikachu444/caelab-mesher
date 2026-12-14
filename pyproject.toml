@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "caelab-mesher"
+dynamic = ["version"]
+description = "Qt-free CAD-to-solver mesh generation, repair and audit for the CAELab toolchain"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "CAELab" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.26",
+    "gmsh>=4.13",
+    "scipy>=1.11",
+    "filelock>=3.12",
+]
+
+[project.optional-dependencies]
+netgen = ["netgen-mesher>=6.2.2404"]
+occt = ["cadquery-ocp>=7.7"]
+test = ["pytest>=8"]
+
+[project.scripts]
+caelab-mesher = "caelab_mesher.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "caelab_mesher.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"caelab_mesher.reconstruction.native" = ["*.so", "*.dylib", "*.dll"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "gmsh: needs the Gmsh Python SDK",
+    "netgen: needs the Netgen Python SDK",
+    "native: needs the built native kernel library",
+    "recovery: reopens saved recovery archives from CAELAB_MESHER_RECOVERY_DIR",
+]

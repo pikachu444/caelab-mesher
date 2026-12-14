@@ -1,0 +1,443 @@
+"""Reopen saved mesher reports without importing any CAD or meshing SDK.
+
+Saved packages written by earlier releases keep their on-disk schema names,
+seed labels and file layout. This module classifies each saved JSON document,
+checks the fields that the mesher relies on when a package is opened again,
+and optionally re-hashes the files a report binds to.
+
+Reports can be read from a folder on disk or streamed straight out of an
+uncompressed or compressed tar archive, so large recovery archives do not have
+to be unpacked first.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import tarfile
+
+from .assets import AssetDigest, sha256_file
+from .errors import PrepError
+
+__all__ = [
+    "KNOWN_SEED_LABELS", "PYRAMID_FREE_METHOD", "COMPLETED_STREAM_SCHEMA", "AUDIT_RESUME_SCHEMA",
+    "ReportCompatibilityError", "ReopenedReport", "ArchiveReopen", "reopen_report", "reopen_document",
+    "reopen_archive",
+]
+
+# Seed labels written into pyramid-free reports. They are persisted values and
+# must stay byte-for-byte identical so that saved packages keep reopening.
+KNOWN_SEED_LABELS = frozenset({
+    "Gmsh Delaunay",
+    "Gmsh HXT after chord refinement",
+    "Gmsh placed Tet4",
+    "Gmsh two-face section sweep",
+    "Netgen OCC",
+    "REA Tet4 checkpoint",
+})
+PYRAMID_FREE_METHOD = "ordered-simplex-thirding"
+COMPLETED_STREAM_SCHEMA = "rea-pyramid-free-completed-stream-v1"
+AUDIT_RESUME_SCHEMA = "rea-pyramid-free-audit-resume-v1"
+ASSEMBLY_JOB_SCHEMA = "independent-pyramid-free-v1"
+TET_HEX_FORMAT = "caelab-tet4-to-hex8"
+CAD_MESH_FORMAT = "caelab-cad-mesh"
+# A completed stream writer records its mesh under the pending name; the audit
+# that follows renames the same bytes to the final name.
+PENDING_MESH, FINAL_MESH = "mesh-unverified.msh", "mesh.msh"
+GRADED_STAGES = frozenset({"raw", "surface", "curve", "oriented"})
+
+_HEX = re.compile(r"[0-9a-f]{64}")
+_MAX_JSON_BYTES = 256 * 1024**2
+
+
+class ReportCompatibilityError(PrepError):
+    """A saved report can no longer be reopened by this release."""
+
+    def __init__(self, message, details=None):
+        super().__init__("report_incompatible", message, details or {})
+
+
+@dataclass(frozen=True)
+class ReopenedReport:
+    path: str
+    kind: str
+    owner: str
+    accepted: bool | None = None
+    seed: str | None = None
+    stage: str | None = None
+    checks: tuple[str, ...] = ()
+    assets: tuple[AssetDigest, ...] = ()
+
+    def summary(self):
+        return {"path": self.path, "kind": self.kind, "owner": self.owner, "accepted": self.accepted,
+                "seed": self.seed, "stage": self.stage, "checks": list(self.checks),
+                "verified_assets": [{"kind": a.kind, "path": a.path, "sha256": a.sha256} for a in self.assets]}
+
+
+@dataclass
+class ArchiveReopen:
+    path: str
+    reports: list = field(default_factory=list)
+
+    def counts(self):
+        counts = {}
+        for report in self.reports:
+            counts[report.kind] = counts.get(report.kind, 0) + 1
+        return dict(sorted(counts.items()))
+
+    def summary(self):
+        seeds = {}
+        for report in self.reports:
+            if report.seed is not None:
+                seeds[report.seed] = seeds.get(report.seed, 0) + 1
+        return {"path": self.path, "documents": len(self.reports), "kinds": self.counts(),
+                "seed_labels": dict(sorted(seeds.items())),
+                "mesher_documents": sum(r.owner == "mesher" for r in self.reports),
+                "verified_assets": sum(len(r.assets) for r in self.reports)}
+
+
+# ---------------------------------------------------------------- sources
+
+class _Folder:
+    """Files addressed relative to one folder on disk."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def _path(self, name):
+        return self.root / PurePosixPath(name)
+
+    def exists(self, name):
+        return self._path(name).is_file()
+
+    def read_json(self, name):
+        path = self._path(name)
+        if path.stat().st_size > _MAX_JSON_BYTES:
+            raise ReportCompatibilityError("The saved JSON document is too large.", {"path": str(path)})
+        return json.loads(path.read_text(encoding="utf8"))
+
+    def digest(self, name):
+        return sha256_file(self._path(name))
+
+    def label(self, name):
+        return str(self._path(name))
+
+
+class _Tar:
+    """Regular file members of one tar archive."""
+
+    def __init__(self, archive, path):
+        self.archive = archive
+        self.path = str(path)
+        self.members = {m.name.lstrip("./"): m for m in archive.getmembers() if m.isfile()}
+        self._digests = {}
+
+    def exists(self, name):
+        return name in self.members
+
+    def _open(self, name):
+        member = self.members.get(name)
+        if member is None:
+            raise ReportCompatibilityError("A file bound by the report is missing from the archive.",
+                                           {"archive": self.path, "member": name})
+        return self.archive.extractfile(member)
+
+    def read_json(self, name):
+        if self.members[name].size > _MAX_JSON_BYTES:
+            raise ReportCompatibilityError("The saved JSON document is too large.", {"member": name})
+        with self._open(name) as stream:
+            return json.loads(stream.read().decode("utf8"))
+
+    def digest(self, name):
+        if name not in self._digests:
+            hasher = hashlib.sha256()
+            with self._open(name) as stream:
+                for block in iter(lambda: stream.read(1 << 22), b""):
+                    hasher.update(block)
+            self._digests[name] = hasher.hexdigest()
+        return self._digests[name]
+
+    def label(self, name):
+        return f"{self.path}!{name}"
+
+
+# ---------------------------------------------------------------- checks
+
+def _fail(message, path, **details):
+    raise ReportCompatibilityError(message, {"path": path, **details})
+
+
+def _hex(value, what, path):
+    if not isinstance(value, str) or not _HEX.fullmatch(value):
+        _fail(f"The saved {what} digest is not a SHA-256 hex string.", path, field=what)
+    return value
+
+
+def _basename(value, what, path):
+    if (not isinstance(value, str) or not value or value in (".", "..")
+            or PurePosixPath(value).name != value or PureWindowsPath(value).name != value):
+        _fail(f"The saved {what} must be a file next to the report.", path, field=what)
+    return value
+
+
+def _relative(value, path):
+    parts = PurePosixPath(value).parts if isinstance(value, str) else ()
+    if (not parts or PurePosixPath(value).is_absolute() or any(p in ("", ".", "..") for p in parts)
+            or "\\" in value or ":" in value):
+        _fail("An archive manifest names a file outside its package.", path, member=value)
+    return value
+
+
+def _size(report, key, path):
+    value = report.get(key)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                              or not math.isfinite(value) or value <= 0):
+        _fail(f"The saved {key} must be a positive finite number.", path, field=key)
+
+
+def _join(folder, name):
+    return f"{folder}/{name}" if folder else name
+
+
+def _verify(source, folder, kind, name, expected, path):
+    member = _join(folder, name)
+    observed = source.digest(member)
+    if observed != expected:
+        raise PrepError("candidate_changed", "A saved file no longer matches its recorded digest.",
+                        {"path": path, "asset": kind, "file": source.label(member)})
+    return AssetDigest(kind, source.label(member), observed)
+
+
+def _pyramid_free_report(report, path, *, pending=False):
+    seed = report.get("seed")
+    if seed not in KNOWN_SEED_LABELS:
+        _fail("The saved pyramid-free report names an unknown Tet seed.", path, seed=seed)
+    accepted = report.get("accepted")
+    if accepted not in ((True, False, None) if pending else (True, False)):
+        _fail("The saved pyramid-free acceptance flag is invalid.", path)
+    if not isinstance(report.get("stage"), str):
+        _fail("The saved pyramid-free report has no stage.", path)
+    for key in ("gmsh_size_mm", "netgen_size_mm"):
+        _size(report, key, path)
+    checks = ["method", "seed_label", "stage", "sizes"]
+    bindings = {}
+    if accepted is True or pending:
+        bindings["source"] = _basename(report.get("source_cad"), "source_cad", path)
+        bindings["seed"] = _basename(report.get("seed_checkpoint"), "seed_checkpoint", path)
+        reference = report.get("reference_cad")
+        reference = reference if isinstance(reference, dict) else {}
+        digests = {"seed": _hex(report.get("seed_checkpoint_sha256"), "seed_checkpoint_sha256", path),
+                   "source": _hex(reference.get("sha256", report.get("sha256")), "source CAD", path)}
+        if "mesh_sha256" in report:
+            digests["msh"] = _hex(report["mesh_sha256"], "mesh_sha256", path)
+        checks.append("bindings")
+        return seed, accepted, checks, bindings, digests
+    return seed, accepted, checks, bindings, {}
+
+
+def _json_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode("utf8")).hexdigest()
+
+
+def _sibling_report(source, folder):
+    name = _join(folder, "report.json")
+    return source.read_json(name) if source.exists(name) else None
+
+
+def _classify(data, name):
+    base = PurePosixPath(name).name
+    if not isinstance(data, dict):
+        return "auxiliary"
+    if data.get("method") == PYRAMID_FREE_METHOD and isinstance(data.get("seed"), str):
+        return "pyramid_free_report"
+    schema = data.get("schema")
+    if schema == COMPLETED_STREAM_SCHEMA:
+        return "pyramid_free_stream_checkpoint"
+    if schema == AUDIT_RESUME_SCHEMA:
+        return "pyramid_free_audit_resume"
+    if schema == ASSEMBLY_JOB_SCHEMA:
+        return "assembly_job"
+    if base == "gmsh-assembly-map.json" or set(data) == {"assets", "gmsh", "netgen"}:
+        return "gmsh_assembly_map"
+    if data.get("format") == TET_HEX_FORMAT:
+        return "tet_hex_archive"
+    if data.get("format") == CAD_MESH_FORMAT:
+        return "cad_mesh_archive"
+    if data.get("source_kind") == "tet4_to_hex8":
+        return "tet_hex_report"
+    if {"dimension", "face_count", "solid_count", "selected_face_ids"} <= set(data):
+        return "cad_mesh_report"
+    if {"completed_parts", "part_results", "total_parts"} <= set(data):
+        return "assembly_summary"
+    if data.get("stage") in GRADED_STAGES and {"mesh_sha256", "source_sha256", "settings"} <= set(data):
+        return "graded_stage"
+    if isinstance(data.get("seed"), dict) and {"source_sha256", "production_approved"} <= set(data):
+        return "graded_result"
+    if {"manifest_sha256", "open_seconds", "preview_only"} <= set(data):
+        return "viewer_review"
+    return "auxiliary"
+
+
+_EXTERNAL = {"auxiliary", "viewer_review"}
+
+
+def _reopen(source, name, data, verify_assets):
+    path = source.label(name)
+    folder = str(PurePosixPath(name).parent)
+    folder = "" if folder == "." else folder
+    kind = _classify(data, name)
+    accepted = seed = stage = None
+    checks, assets = [], []
+    if isinstance(data, dict):
+        stage = data.get("stage") if isinstance(data.get("stage"), str) else None
+        accepted = data.get("accepted") if isinstance(data.get("accepted"), bool) else None
+
+    if kind == "pyramid_free_report":
+        seed, accepted, checks, bindings, digests = _pyramid_free_report(data, path)
+        if verify_assets and accepted is True:
+            for role, file in (("msh", "mesh.msh"), ("source", bindings["source"]), ("seed", bindings["seed"])):
+                expected = digests.get(role) or source.digest(_join(folder, file))
+                assets.append(_verify(source, folder, role, file, expected, path))
+            checks.append("asset_digests")
+
+    elif kind == "pyramid_free_stream_checkpoint":
+        snapshot = data.get("report_snapshot")
+        if data.get("writer_complete") is not True or not isinstance(snapshot, dict):
+            _fail("The stream writer checkpoint is incomplete.", path)
+        if _json_digest(snapshot) != data.get("report_snapshot_sha256"):
+            _fail("The stream writer report snapshot changed.", path)
+        if snapshot.get("method") != PYRAMID_FREE_METHOD:
+            _fail("The stream writer checkpoint does not hold a pyramid-free report.", path)
+        seed, _, checks, _, _ = _pyramid_free_report(snapshot, path, pending=True)
+        checks = ["schema", "snapshot_digest"] + checks
+        recorded = data.get("assets")
+        if not isinstance(recorded, dict):
+            _fail("The stream writer checkpoint has no asset table.", path)
+        for role, entry in sorted(recorded.items()):
+            if not isinstance(entry, dict):
+                _fail("The stream writer asset table is invalid.", path, role=role)
+            file = _basename(entry.get("name"), f"{role} asset", path)
+            expected = _hex(entry.get("sha256"), f"{role} asset", path)
+            if role == "msh" and file == PENDING_MESH and not source.exists(_join(folder, file)):
+                file = FINAL_MESH
+            if verify_assets:
+                assets.append(_verify(source, folder, role, file, expected, path))
+        checks.append("asset_table")
+
+    elif kind == "pyramid_free_audit_resume":
+        if not isinstance(data.get("stage"), str) or not isinstance(data.get("attempt"), str):
+            _fail("The audit progress record is incomplete.", path)
+        table = data.get("assets_sha256", {})
+        if not isinstance(table, dict):
+            _fail("The audit progress asset table is invalid.", path)
+        for role, value in table.items():
+            _hex(value, f"{role} asset", path)
+        if "mesh_sha256" in data:
+            _hex(data["mesh_sha256"], "mesh_sha256", path)
+        checks = ["schema", "stage", "digests"]
+        mesh = _join(folder, FINAL_MESH)
+        if verify_assets and data.get("stage") == "complete" and "msh" in table and source.exists(mesh):
+            assets.append(_verify(source, folder, "msh", "mesh.msh", table["msh"], path))
+
+    elif kind == "gmsh_assembly_map":
+        table = data.get("assets")
+        if not isinstance(table, dict) or not isinstance(data.get("gmsh"), dict):
+            _fail("The Gmsh assembly map is incomplete.", path)
+        for role, value in table.items():
+            _hex(value, f"{role} asset", path)
+        checks = ["assets", "gmsh_geometry"]
+        report = _sibling_report(source, folder) if verify_assets else None
+        if report is not None:
+            names = {"msh": "mesh.msh", "source": report.get("source_cad"), "seed": report.get("seed_checkpoint")}
+            for role in ("msh", "source", "seed"):
+                if role in table:
+                    assets.append(_verify(source, folder, role, _basename(names[role], role, path),
+                                          table[role], path))
+
+    elif kind in ("tet_hex_archive", "cad_mesh_archive"):
+        versions = (1, 2, 3) if kind == "tet_hex_archive" else (1,)
+        table = data.get("sha256")
+        if data.get("version") not in versions or not isinstance(table, dict) or not table:
+            _fail("The saved archive manifest version or digest table is not supported.", path)
+        for member, value in sorted(table.items()):
+            _relative(member, path)
+            _hex(value, member, path)
+            if verify_assets:
+                assets.append(_verify(source, folder, member, member, value, path))
+        checks = ["format", "version", "digest_table"]
+
+    elif kind == "tet_hex_report":
+        if not isinstance(data.get("metrics"), dict):
+            _fail("The Tet-to-Hex report has no metrics.", path)
+        checks = ["source_kind", "metrics"]
+
+    elif kind == "cad_mesh_report":
+        if data.get("dimension") not in (2, 3) or any(
+                type(data.get(k)) is not int or data[k] < 0 for k in ("face_count", "solid_count")):
+            _fail("The CAD mesh report dimension or counts are invalid.", path)
+        checks = ["dimension", "counts"]
+
+    elif kind == "assembly_job":
+        _size(data, "size_mm", path)
+        _hex(data.get("source_sha256"), "source_sha256", path)
+        checks = ["schema", "source_digest"]
+
+    elif kind == "assembly_summary":
+        if type(data.get("total_parts")) is not int or not isinstance(data.get("part_results"), (list, dict)):
+            _fail("The assembly summary is incomplete.", path)
+        checks = ["parts"]
+
+    elif kind == "graded_stage":
+        _hex(data.get("mesh_sha256"), "mesh_sha256", path)
+        _hex(data.get("source_sha256"), "source_sha256", path)
+        checks = ["stage", "digests"]
+
+    elif kind == "graded_result":
+        record = data["seed"]
+        if not isinstance(record.get("path"), str):
+            _fail("The graded result seed record has no path.", path)
+        _hex(record.get("sha256"), "seed", path)
+        _hex(data.get("source_sha256"), "source_sha256", path)
+        checks = ["seed_record", "digests"]
+
+    owner = "external" if kind in _EXTERNAL else "mesher"
+    return ReopenedReport(path, kind, owner, accepted, seed, stage, tuple(checks), tuple(assets))
+
+
+# ---------------------------------------------------------------- public API
+
+def reopen_document(data, *, name="report.json", folder=None, verify_assets=False):
+    """Reopen an already parsed JSON document, optionally beside its saved files."""
+    source = _Folder(folder if folder is not None else ".")
+    return _reopen(source, name, data, verify_assets and folder is not None)
+
+
+def reopen_report(path, *, verify_assets=False):
+    """Reopen one saved JSON report from disk, or every JSON document in a tar archive."""
+    path = Path(path).expanduser().resolve()
+    if path.is_dir():
+        path = path / "report.json"
+    if path.suffix != ".json" and tarfile.is_tarfile(path):
+        return reopen_archive(path, verify_assets=verify_assets)
+    source = _Folder(path.parent)
+    return _reopen(source, path.name, source.read_json(path.name), verify_assets)
+
+
+def reopen_archive(path, *, verify_assets=False):
+    """Reopen every JSON document inside a saved tar archive without unpacking it."""
+    path = Path(path).expanduser().resolve()
+    result = ArchiveReopen(str(path))
+    with tarfile.open(path, "r:*") as archive:
+        source = _Tar(archive, path)
+        for name in sorted(n for n in source.members if n.endswith(".json")):
+            try:
+                data = source.read_json(name)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ReportCompatibilityError("A saved JSON document cannot be parsed.",
+                                               {"path": source.label(name), "error": str(error)}) from error
+            result.reports.append(_reopen(source, name, data, verify_assets))
+    return result
