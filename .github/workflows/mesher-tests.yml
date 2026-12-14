@@ -49,7 +49,8 @@ jobs:
       - name: Unit and Gmsh integration tests
         env:
           CAELAB_MESHER_NATIVE_LIBRARY: ${{ github.workspace }}/native/build/reconstruction/libcaelab_mesher_kernels.so
-        run: "$RUNNER_TEMP/clean/bin/python" -m pytest -q -ra -m "not netgen"
+        run: |
+          "$RUNNER_TEMP/clean/bin/python" -m pytest -q -ra -m "not netgen"
 
   netgen:
     name: linux / netgen
@@ -69,7 +70,8 @@ jobs:
       - name: Netgen CAD meshing tests
         env:
           CAELAB_NETGEN_PYTHON: ${{ runner.temp }}/ng/bin/python
-        run: "$RUNNER_TEMP/ng/bin/python" -m pytest -q -ra tests/test_integration_netgen.py tests/test_cli_and_cad_helpers.py
+        run: |
+          "$RUNNER_TEMP/ng/bin/python" -m pytest -q -ra tests/test_integration_netgen.py tests/test_cli_and_cad_helpers.py
 
   occt-tools:
     name: linux / OCCT tools
@@ -115,4 +117,5 @@ jobs:
         shell: bash
         env:
           CAELAB_MESHER_NATIVE_LIBRARY: ${{ github.workspace }}\native\build\reconstruction\Release\caelab_mesher_kernels.dll
-        run: "$RUNNER_TEMP/clean/Scripts/python" -m pytest -q -ra -m "not netgen"
+        run: |
+          "$RUNNER_TEMP/clean/Scripts/python" -m pytest -q -ra -m "not netgen"
