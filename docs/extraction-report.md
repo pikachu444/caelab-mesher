@@ -132,4 +132,5 @@ The tests are new; no oracle fixture or oracle test was used.
 - The structured-recipe source kind (`structured_recipe`) returns `unsupported_source`.
 - Admission of hybrid or revolved generated solids is left to `caelab-prep`.
 - The worker rejects resumable optimizer checkpoints and boundary layers (`wall_layers`).
+- The Open CASCADE tools need OCCT 7.7 or newer, because they use the exact-check `BRepCheck_Analyzer` overload. CI builds them against conda-forge OCCT 8.0; Ubuntu 24.04's OCCT 7.6 packages are rejected at configure time.
 - PyPI has no Gmsh wheel for Linux aarch64. On that platform, install Gmsh from conda-forge or the Gmsh SDK and install this package with `--no-deps`.

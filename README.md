@@ -22,7 +22,7 @@ PyPI has no Gmsh wheel for Linux aarch64. On that platform, use the Gmsh SDK or 
 
 ```bash
 python tools/build_native.py                          # caelab_mesher_kernels (C++20, no dependencies)
-python tools/build_native.py --occt --occt-prefix ... # also occt_volume, precise_brep, radial_bounds, medial_distance
+python tools/build_native.py --occt --occt-prefix ... # also occt_volume, precise_brep, radial_bounds, medial_distance (OCCT >= 7.7)
 ```
 
 Each wrapper falls back to NumPy when the kernel library is missing. To use a library from somewhere else, set `CAELAB_MESHER_NATIVE_LIBRARY` to its path.
