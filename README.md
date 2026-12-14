@@ -1,7 +1,65 @@
-﻿# caelab-mesher
+# caelab-mesher
 
-Standalone geometry-bound finite element mesher for the CAELab toolchain (Qt-free, Apache-2.0).
+A standalone, geometry-bound finite element mesher for the CAELab toolchain. It has no Qt dependency and is licensed under Apache-2.0.
 
-- **Inputs**: CAD geometry (`STEP` / `BREP`)
-- **Outputs**: Neutral meshes (`MSH`), structured/hybrid diagnostics JSON, and solver mesh includes
-- **Status**: Repository initialized for Stage 2 clean extraction (`CONS-02`, private until provenance audit & verification complete).
+- **Inputs**: CAD geometry (`STEP` / `BREP` / `IGES`)
+- **Outputs**: neutral meshes (`MSH 4.1`), diagnostics JSON, and CalculiX mesh includes
+- **Backends**: [Gmsh](https://gmsh.info) (required) and [Netgen/NGSolve](https://ngsolve.org) (optional), plus optional Open CASCADE command-line tools
+- **Status**: Stage 2 clean extraction (CONS-02). See [docs/extraction-report.md](docs/extraction-report.md).
+
+## Install
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install .                 # numpy, scipy, gmsh, filelock
+pip install ".[netgen]"       # optional Netgen OCC backend
+caelab-mesher --version
+```
+
+PyPI has no Gmsh wheel for Linux aarch64. On that platform, use the Gmsh SDK or conda-forge `gmsh` and install with `pip install --no-deps .`.
+
+## Native components (optional)
+
+```bash
+python tools/build_native.py                          # caelab_mesher_kernels (C++20, no dependencies)
+python tools/build_native.py --occt --occt-prefix ... # also occt_volume, precise_brep, radial_bounds, medial_distance (OCCT >= 7.7)
+```
+
+Each wrapper falls back to NumPy when the kernel library is missing. To use a library from somewhere else, set `CAELAB_MESHER_NATIVE_LIBRARY` to its path.
+
+## Reopen saved reports
+
+```bash
+caelab-mesher reopen path/to/package            # one report folder or report.json
+caelab-mesher reopen --verify-assets saved.tar  # every JSON in an archive, with SHA-256 bindings
+```
+
+## Tests
+
+```bash
+pip install ".[test]"
+python -m pytest                                  # unit + Gmsh integration
+CAELAB_NETGEN_PYTHON=/path/to/python python -m pytest -m netgen
+CAELAB_MESHER_RECOVERY_DIR=~/saved python -m pytest -m recovery
+```
+
+The suite includes an AST dependency-boundary test (no Qt, host-application or solver-layer imports) and a forbidden-marker scan.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `CAELAB_NETGEN_PYTHON`, `CAELAB_NETGEN_ROOT`, `CAELAB_NETGEN_PREFIX` | Python runtime used for Netgen workers |
+| `CAELAB_MESHER_GEOMETRY_CONFIG` | Path of the runtime configuration JSON |
+| `CAELAB_MESHER_NATIVE_LIBRARY` | Explicit kernel library |
+| `CAELAB_MESHER_MEMORY_LIMIT_MIB`, `CAELAB_MESHER_DEADLINE_MONOTONIC` | Worker limits (set by the parent process) |
+| `CAELAB_MESHER_RADIAL_BOUNDS`, `CAELAB_MESHER_PRECISE_BREP_WRITER`, `CAELAB_MESHER_OCCT_VOLUME_CHECK` | Paths of the Open CASCADE tools |
+
+## Repository Ownership (4-Repo Architecture)
+
+| Repository | Owned Scope | Current Status |
+|---|---|---|
+| **caelab-mesher** (this repo) | Qt-free, host-free standalone CAD mesher, recovery reopen CLI, and C++20/OCCT kernels | **Stage 2 active** (`PR #2`, Apache-2.0, `PRIVATE`) |
+| `caelab-prep` | Canonical shared CAE core, desktop preprocessor GUI, solver gates, adoption & Undo | Active (`PR #102` merged) |
+| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO, Windows bundle | Active (`PR #151` merged) |
+| Upstream equivalence reference repo | Original-product equivalence benchmarks, `RESTORED_DERIVED` & oracle records | Transitioning to reference role (`Stage 3A` pending) |

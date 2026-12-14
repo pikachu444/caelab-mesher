@@ -1,0 +1,136 @@
+# CONS-02 extraction report
+
+This document records how the `caelab-mesher` package was extracted from the
+upstream REA application repository (branch `codex/mesher-placed-volumes`,
+reference commit `7ec4390`; its `src/` and `native/` trees are identical to
+those at the Stage 1 audit base `88df4bf`). It follows the Stage 1
+provenance audit (`docs/provenance-audit-stage1.md` on that branch).
+
+No upstream git history was imported. Each file was copied from a read-only
+`git archive` snapshot. Files that were not classified `CLEAN` were either
+excluded or rewritten from public documentation.
+
+## 1. Scope
+
+The mesher import closure has 144 modules: 121 `CLEAN`, 4 `RESTORED_DERIVED`
+and 19 `AMBIGUOUS`.
+
+| Group | Count | Treatment |
+|---|---:|---|
+| `CLEAN` mesher modules | 113 | Copied, then mechanically renamed (section 4) |
+| `CLEAN` solver-adoption / solver-deck layers (`application/{generated_mesh_adoption,mesher_solver_gate,solver_capabilities}.py`, `radioss/{modeling,solid_wedge,tetra10}.py`) | 6 | **Excluded.** These belong to `caelab-prep`. Call sites take an injected `solver_gate` instead (section 3). |
+| `CLEAN` `cae_core/{__init__,errors}.py` | 2 | Replaced by `caelab_mesher.errors` |
+| `RESTORED_DERIVED` Python modules | 4 | **Excluded.** Call sites were moved to public Gmsh/Netgen APIs or NumPy (section 2.1). |
+| `AMBIGUOUS` helpers | 19 | Re-implemented from public documentation, or dropped when no extracted caller needs them (section 2.2). |
+| `CLEAN` native kernels | 10 | Copied. `--version` was added (section 5). |
+| `RESTORED_DERIVED` native sources (`native/reconstruction/{quad,tetra,qmorph}.{cpp,hpp}`) | 6 | **Excluded.** |
+| Oracle fixtures / oracle tests | 46 / 37 | **Excluded.** None were copied. New tests were written (section 6). |
+
+Two `CLEAN` modules moved between layers to remove reverse imports:
+
+- `application/tet10_geometry.py` → `adapters/tet10_geometry.py`. Adapters imported it.
+- `adapters/solidcraft_source.py` → `application/solidcraft_source.py`. It imported application code.
+
+Layering is enforced by `tests/test_dependency_boundaries.py`:
+`errors`/`assets` < `reconstruction` < `adapters` < `application`/`reports` < `cli`.
+
+## 2. Replacements
+
+### 2.1 `RESTORED_DERIVED` call sites
+
+| Excluded module | Former use | Replacement (public source) |
+|---|---|---|
+| `reconstruction/native/tetra.py` and `native/reconstruction/tetra.{cpp,hpp}` | Tet quality values in `cad_volume_quality` | `reconstruction/tet_quality.py`. NumPy computes minimum altitude over longest edge, normalized to 1 for the regular tetrahedron (textbook geometry; Verdict-style normalization). |
+| `reconstruction/native/quad.py` and `native/reconstruction/quad.{cpp,hpp}` | Quad shape metrics | `surface_geometry.quad_scaled_jacobian`. NumPy computes the minimum normalized corner Jacobian (Verdict quad scaled Jacobian definition). |
+| `reconstruction/structured_surface.py` and `native/reconstruction/qmorph.{cpp,hpp}` | Mapped (transfinite) faces, and quad conversion for Quad-Dom/Quad-Only | Mapped faces are **not provided**; each face records the structured-unavailable reason. Quads come from `surface_geometry.convert_face_quads`, a greedy triangle-pair merge with a quality floor and fold limit. Edge seeding comes from `edge_partition.seed_parameters` (arc-length table plus geometric bias), passed to Netgen's public `Edge.partition` API. |
+| `reconstruction/netgen_fill.py` | Netgen runtime discovery in `CadMeshJob` | `geometry_runtime.netgen_runtime()` (a `CLEAN` module). The worker uses only the public `netgen.occ.OCCGeometry.GenerateMesh(...)` and `MeshingStep` API. |
+
+### 2.2 `AMBIGUOUS` helpers
+
+| Helper | Status in caelab-mesher |
+|---|---|
+| `adapters/msh_worker.py` | Rewritten. An ASCII MSH 4.1 reader follows the Gmsh reference manual §10.1 (sections, entity blocks, element type table) and has a JSON CLI. |
+| `application/storage.py` | Rewritten. Memory/disk preflight uses `/proc/meminfo`, cgroup v1/v2 limits, `GlobalMemoryStatusEx`, `os.sysconf` and `RLIMIT_AS`. Zip preflight uses `zipfile` metadata. |
+| `application/surface_tet.py` | Rewritten as `adapters/surface_tet.py`, because adapters are its callers. It loads closed TRI3 surfaces, runs exact rational intersection predicates, computes tet metrics (signed volume, corner scaled Jacobian, edge ratio) and does interior Laplacian smoothing. |
+| `reconstruction/cad_meshing.py` | Rewritten. `CadMesh`, an array audit, and a worker that calls the Netgen OCC public API. Unsupported request keys (`optimizer_checkpoint`, `wall_layers`) are rejected explicitly. |
+| `reconstruction/cad_thickness.py` | Rewritten. It validates thickness fields (schema 1) and maps constant thickness per face exactly. Sampled fields are reported as unmapped and are not interpolated. |
+| `reconstruction/surface_geometry.py` | Rewritten (see 2.1). |
+| `reconstruction/native/_loader.py` | Rewritten. A `ctypes` loader that searches `CAELAB_MESHER_NATIVE_LIBRARY`, the package directory, then CMake build trees. |
+| `reconstruction/runner/_windows.py` | Rewritten from the Win32 Job Object, Toolhelp32 and `ResumeThread` documentation, using `ctypes`. It imports cleanly on POSIX. |
+| `reconstruction/worker_paths.py` | Rewritten with `importlib.util.find_spec`. |
+| `native/reconstruction/CMakeLists.txt` and `common.hpp` | Rewritten. They build **only** the 5 `CLEAN` kernels plus `version.cpp` into `caelab_mesher_kernels`. |
+| `reconstruction/native/surface.py` (and its kernel `native/reconstruction/surface_predicates.cpp`, which is not among the 10 `CLEAN` native files) | Not needed. Its only caller was replaced; exact predicates now live in `adapters/surface_tet.py`. |
+| `application/structured_geometry.py`, `application/structured_mesh.py`, `application/recipe_io.py`, `application/feature_archives.py`, `reconstruction/cad_bindings.py`, `reconstruction/cad_mesh_ancestry.py` | Not needed. Their only callers were the structured-recipe adoption path (now `unsupported_source`) or `caelab-prep` document code. |
+| `cae_core/document.py`, `product_identity.py` | Not needed. `cae_core.errors.PrepError` became `caelab_mesher.errors` (`MesherError`, with `PrepError` as an alias). |
+| `radioss/deck.py` | Excluded (solver layer owned by `caelab-prep`). |
+
+### 2.3 Other new modules
+
+| Module | Purpose |
+|---|---|
+| `errors.py`, `assets.py` | Base error type, and the `AssetDigest`/`sha256_file` used for package bindings. |
+| `adapters/calculix_blocks.py` | CalculiX `*NODE`/`*ELEMENT` block writers, written from the CalculiX CCX input-deck manual (free format, 16 entries per line, at most 20 characters per numeric field). They replace imports from the excluded solver gate. |
+| `adapters/pyramid_free_package.py` | Package binding and inspection helpers, moved out of `application/pyramid_free.py` so adapters no longer import the application layer. |
+| `application/generated_admission.py` | The mesher side of generated-solid admission (`tet4_to_hex8`, `pyramid_free`). Solver checks are injected (`solver_gate=`) by the caller. |
+| `reconstruction/edge_partition.py`, `reconstruction/tet_quality.py` | See 2.1. |
+| `reports.py`, `cli.py` | Reopen saved reports and archives; `caelab-mesher --version`. |
+
+## 3. Leakage points removed
+
+- `from ..cae_core.errors import PrepError` → `from ..errors import PrepError`.
+- `product_identity` was removed. No module reads product branding.
+- `adapters → application` reverse imports were resolved with the moves listed in section 1 and the new `adapters/pyramid_free_package.py` and `adapters/calculix_blocks.py`.
+- The solver-adoption hooks became parameters. `read_native_admission(native, *, solver_gate=None)` no longer imports the solver layer.
+- Every legacy environment variable, temp-directory prefix and runtime-config path was renamed to the `CAELAB_MESHER_*` / `caelab-mesher` namespace:
+  - `CAELAB_MESHER_MEMORY_LIMIT_MIB`, `CAELAB_MESHER_DEADLINE_MONOTONIC`
+  - `CAELAB_MESHER_RADIAL_BOUNDS`, `CAELAB_MESHER_PRECISE_BREP_WRITER`, `CAELAB_MESHER_OCCT_VOLUME_CHECK`
+  - `CAELAB_MESHER_TET_OPTIMIZER_AUDIT`, `CAELAB_MESHER_GEOMETRY_CONFIG`
+  - the `CAELAB_MESHER_RUNTIME=` probe prefix and the `CAELab/caelab-mesher/geometry/runtimes.json` config path
+
+  This includes the strings in `cad_volume_quality.py` and `geometry_runtime.py`.
+- `tests/test_forbidden_markers.py` scans every tracked file for the legacy product and tooling markers listed in the CONS-02 issue. It requires 0 hits, no `caelab_prep` string in `src/`, and no legacy-prefixed environment-variable literals.
+
+## 4. Persisted compatibility
+
+Saved packages must keep reopening. These **persisted values are unchanged on purpose**:
+
+- Seed labels: `Gmsh Delaunay`, `Gmsh HXT after chord refinement`, `Gmsh placed Tet4`, `Gmsh two-face section sweep`, `Netgen OCC`, `REA Tet4 checkpoint`.
+- Schemas: `rea-pyramid-free-completed-stream-v1`, `rea-pyramid-free-audit-resume-v1`, `independent-pyramid-free-v1`.
+- Archive formats: `caelab-tet4-to-hex8` (versions 1–3) and `caelab-cad-mesh` (version 1).
+- MSH comment keys written by the stream writer (`REA source CAD sha256`, `REA geometry provenance`), the OCCT volume tool output prefix, and the uuid5 namespace string used for mesh UUIDs.
+
+`caelab_mesher.reports` classifies saved JSON documents. It validates the fields that reopening relies on. With `--verify-assets`, it re-hashes every file a report binds to, streaming straight from tar archives without unpacking them.
+
+## 5. Native components
+
+| Target | Sources | Dependencies | `--version` |
+|---|---|---|---|
+| `caelab_mesher_kernels` (shared library) | `corner_scores`, `facet_pairs`, `numeric_rows`, `size_field`, `tet_penalty`, `version.cpp` | none (C++20) | `caelab_mesher_kernels_version()` |
+| `medial_distance` (shared library) | `medial/medial_distance.cpp` | Open CASCADE | `medial_distance_version()` |
+| `occt_volume`, `precise_brep`, `radial_bounds` (executables) | `assembly/*.cpp` | Open CASCADE | `--version` / `-V` prints `<tool> 0.1.0 (OCCT x.y.z)` |
+| `tools/build_native.py` | | CMake ≥ 3.20 | `--version` |
+
+## 6. Verification
+
+The tests are new; no oracle fixture or oracle test was used.
+
+| Suite | What it checks |
+|---|---|
+| `test_dependency_boundaries.py` | AST import graph: no Qt, `caelab_prep`, `cae_core` or solver imports; layer order; excluded modules absent; module strings resolve; import without SDKs. |
+| `test_forbidden_markers.py` | Marker scan with 0 hits required. |
+| `test_base_modules.py`, `test_geometry_helpers.py`, `test_msh_worker.py`, `test_cli_and_cad_helpers.py` | Unit tests for rewritten helpers. |
+| `test_native_kernels.py` | Native results agree with NumPy (finite-difference gradient for `tet_penalty`). |
+| `test_reports.py` | Every seed label reopens, tampering is detected, tar streaming works, persisted identifiers are unchanged. |
+| `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
+| `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
+| `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
+
+## 7. Known limitations
+
+- Mapped/transfinite structured faces are not available. Quad-Dom/Quad-Only use triangle pairing plus the planar strip completion in `quad_strips`. Quad-Only can still leave triangles on faces that cannot be completed; the per-face diagnostics report them.
+- Sampled (non-constant) CAD thickness fields are reported as unmapped and are not interpolated.
+- The structured-recipe source kind (`structured_recipe`) returns `unsupported_source`.
+- Admission of hybrid or revolved generated solids is left to `caelab-prep`.
+- The worker rejects resumable optimizer checkpoints and boundary layers (`wall_layers`).
+- The Open CASCADE tools need OCCT 7.7 or newer, because they use the exact-check `BRepCheck_Analyzer` overload. CI builds them against conda-forge OCCT 8.0; Ubuntu 24.04's OCCT 7.6 packages are rejected at configure time.
+- PyPI has no Gmsh wheel for Linux aarch64. On that platform, install Gmsh from conda-forge or the Gmsh SDK and install this package with `--no-deps`.
