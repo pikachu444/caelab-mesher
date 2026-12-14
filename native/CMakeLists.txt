@@ -14,7 +14,11 @@ option(CAELAB_MESHER_WITH_OCCT "Build the Open CASCADE tools and medial library"
 add_subdirectory(reconstruction)
 
 if(CAELAB_MESHER_WITH_OCCT)
+  # The tools use OCCT 7.7+ APIs (e.g. exact BRepCheck_Analyzer checks).
   find_package(OpenCASCADE REQUIRED COMPONENTS FoundationClasses ModelingData ModelingAlgorithms)
+  if(OpenCASCADE_VERSION VERSION_LESS 7.7)
+    message(FATAL_ERROR "Open CASCADE 7.7 or newer is required (found ${OpenCASCADE_VERSION})")
+  endif()
   add_subdirectory(assembly)
   add_subdirectory(medial)
 endif()

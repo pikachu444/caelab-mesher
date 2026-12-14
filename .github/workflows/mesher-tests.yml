@@ -81,12 +81,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Open CASCADE development packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev libocct-data-exchange-dev libtbb-dev
+      - name: Open CASCADE 8.0 from conda-forge
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: occt
+          create-args: -c conda-forge occt=8.0=novtk*
       - name: Build kernels, OCCT tools and medial library
-        run: python tools/build_native.py --occt
+        run: python tools/build_native.py --occt --occt-prefix "$MAMBA_ROOT_PREFIX/envs/occt"
       - name: Native --version
         run: |
+          export LD_LIBRARY_PATH="$MAMBA_ROOT_PREFIX/envs/occt/lib"
           for tool in occt_volume precise_brep radial_bounds; do native/build/assembly/$tool --version; done
           python - <<'PY'
           import ctypes, glob
