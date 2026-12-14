@@ -54,3 +54,12 @@ The suite includes an AST dependency-boundary test (no Qt, host-application or s
 | `CAELAB_MESHER_NATIVE_LIBRARY` | Explicit kernel library |
 | `CAELAB_MESHER_MEMORY_LIMIT_MIB`, `CAELAB_MESHER_DEADLINE_MONOTONIC` | Worker limits (set by the parent process) |
 | `CAELAB_MESHER_RADIAL_BOUNDS`, `CAELAB_MESHER_PRECISE_BREP_WRITER`, `CAELAB_MESHER_OCCT_VOLUME_CHECK` | Paths of the Open CASCADE tools |
+
+## Repository Ownership (4-Repo Architecture)
+
+| Repository | Owned Scope | Current Status |
+|---|---|---|
+| **caelab-mesher** (this repo) | Qt-free, host-free standalone CAD mesher, recovery reopen CLI, and C++20/OCCT kernels | **Stage 2 active** (`PR #2`, Apache-2.0, `PRIVATE`) |
+| `caelab-prep` | Canonical shared CAE core, desktop preprocessor GUI, solver gates, adoption & Undo | Active (`PR #102` merged) |
+| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO, Windows bundle | Active (`PR #151` merged) |
+| Upstream equivalence reference repo | Original-product equivalence benchmarks, `RESTORED_DERIVED` & oracle records | Transitioning to reference role (`Stage 3A` pending) |
