@@ -112,8 +112,9 @@ int measure(const char* path) {
     std::cout << "volume-1 " << OCC_VERSION_COMPLETE << ' ' << solids.Extent() << ' '
               << faces.Extent() << ' ' << vertices.Extent() << '\n';
     gp_XYZ center(0., 0., 0.);
-    for (const auto& vertex : vertices) {
-        const auto p = BRep_Tool::Pnt(TopoDS::Vertex(vertex));
+    // Index loops: range iteration over OCCT maps needs OCCT 7.8 or newer.
+    for (int i = 1; i <= vertices.Extent(); ++i) {
+        const auto p = BRep_Tool::Pnt(TopoDS::Vertex(vertices(i)));
         center += p.XYZ();
         std::cout << p.X() << ' ' << p.Y() << ' ' << p.Z() << '\n';
     }
@@ -130,7 +131,7 @@ int measure(const char* path) {
     }
     for (int panels : {128, 256}) {
         long double value = 0.;
-        for (const auto& face : faces) value += flux(TopoDS::Face(face), center, panels);
+        for (int i = 1; i <= faces.Extent(); ++i) value += flux(TopoDS::Face(faces(i)), center, panels);
         std::cout << static_cast<double>(value) << '\n';
     }
     return 0;
