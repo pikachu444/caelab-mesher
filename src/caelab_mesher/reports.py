@@ -283,6 +283,35 @@ def _linear_assets(source, folder, name, data, verify):
     table = data.get("assets")
     cad = _basename(data.get("source_cad"), "source CAD", path)
     required = {cad, "mesh.msh"}
+    version, order = options.get("msh_version", "4.1"), options.get("order", 1)
+    verification = data.get("verification")
+    if type(order) is not int or order not in (1, 2) or version not in ("4.1", "2.2"):
+        _fail("Invalid mesh export profile.", path)
+    if order == 2 or version == "2.2":
+        if (not isinstance(verification, dict) or verification.get("msh_version") != version
+                or verification.get("round_trip") is not True):
+            _fail("Missing mesh read-back verification.", path)
+    if version == "2.2":
+        required.add("mesh.msh22.meta.json")
+    if order == 2:
+        summary = data["summary"]
+        audit = summary.get("high_order")
+        counts = summary.get("counts", {})
+        if (not isinstance(audit, dict) or not isinstance(counts, dict)
+                or set(counts) != ({"tri6", "tet10"} if options.get("dimension") == 3 else {"tri6"})
+                or not all(type(v) is int and v > 0 for v in counts.values())
+                or audit.get("certified_cells") != sum(counts.values())
+                or verification.get("bernstein") != audit):
+            _fail("Incomplete quadratic certificate.", path)
+        if options.get("calculix"):
+            ccx = summary.get("calculix")
+            check = verification.get("calculix")
+            if (not isinstance(ccx, dict) or ccx.get("counts") != counts
+                    or not isinstance(ccx.get("high_order"), dict)
+                    or ccx["high_order"].get("certified_cells") != sum(counts.values())
+                    or not isinstance(check, dict) or check.get("type") != "C3D10"
+                    or check.get("connectivity_bijection") is not True or check.get("positive_jacobians") is not True):
+                _fail("Incomplete CalculiX read-back verification.", path)
     if data["options"].get("calculix"):
         required.add("mesh.inp")
     if (not isinstance(table, dict) or set(table) != required

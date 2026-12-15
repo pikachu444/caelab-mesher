@@ -1,0 +1,183 @@
+"""Elevate an oriented, restored OCC simplex complex by shared edge ID."""
+from collections import defaultdict
+
+import numpy as np
+
+from ..reconstruction.high_order_quality import EDGES, element_quality, tri6_gauss_geometry
+from ..reconstruction.tet_optimizer import curved_midside_trial
+from .occ_carriers import _project
+
+_FAMILY = (None, "line3", "tri6", "tet10")
+
+
+def _face_targets(model, tag, chords):
+    xyz, uv = _project(model, tag, chords)
+    if not np.isfinite(xyz).all() or model.isInside(2, tag, uv, True) != len(chords):
+        raise ValueError(f"Quadratic projection outside trimmed CAD face {tag}")
+    return xyz
+
+
+def _backtrack(xyz, first, straight, target, groups, h, changed=None):
+    """Damp shared unknowns, retesting the complete union of changed stars."""
+    alpha = np.ones(len(straight))
+    rejected = []
+    for step in range(14):
+        xyz[first:] = np.where(alpha[:, None] == 1, target, straight + alpha[:, None]*(target-straight))
+        failed = []
+        for family, rows, normal in groups:
+            count = 3 if family == "tri6" else 4
+            if changed is not None:
+                affected = changed[rows[:, count:]-first].any(axis=1)
+                rows = rows[affected]
+                if not len(rows):
+                    continue
+                if normal is not None:
+                    normal = normal[affected]
+            q = element_quality(family, xyz[rows], normal=normal, h=h)
+            bad = ~q.certified_positive | (q.distortion < .1)
+            if step == 0:
+                bad |= (q.sicn < .025) | (q.sj < .025)
+            if bad.any():
+                failed.append(rows[bad, count:].ravel()-first)
+                if step == 0 and family == "tet10":
+                    rejected.append(rows[bad])
+        if not failed:
+            return alpha, step, rejected
+        if step == 12:
+            # A last local step can invalidate a neighbouring star. Test
+            # the common affine limit on the *entire* mesh before refusal.
+            alpha.fill(0.)
+            changed = None
+            continue
+        changed = np.zeros(len(alpha), bool)
+        changed[np.concatenate(failed)] = True
+        alpha[changed] /= 2
+    raise ValueError("Unable to certify quadratic cells at straight midpoints")
+
+
+def _redistribute(model, xyz, first, target, groups, rejected, owners, lengths):
+    """Lift a damped star back onto the original trimmed surface charts."""
+    moving = np.array([i for i in np.unique(np.vstack(rejected)[:, 4:]) if owners[i][0] == 2], int)
+    if not len(moving):
+        return moving
+    faces = np.array([owners[i][1] for i in moving])
+    charts = []
+    for tag in np.unique(faces):
+        at = np.flatnonzero(faces == tag)
+        ids = moving[at]
+        uv = model.getParametrization(2, tag, target[ids-first].ravel()).reshape(-1, 2)
+        tangent = model.getDerivative(2, tag, uv.ravel()).reshape(-1, 2, 3)
+        speed = np.linalg.norm(tangent, axis=2)
+        if not np.all(speed > 0):
+            raise ValueError("Singular CAD chart at movable midside")
+        charts.append((tag, at, uv, lengths[ids-first, None]/speed))
+
+    def chart(step):
+        positions = np.empty((len(moving), 3))
+        tangent = np.empty((len(moving), 2, 3))
+        for tag, at, base, scale in charts:
+            uv = (base+step[at]*scale).ravel()
+            positions[at] = model.getValue(2, tag, uv).reshape(-1, 3)
+            tangent[at] = model.getDerivative(2, tag, uv).reshape(-1, 2, 3)*scale[..., None]
+        return positions, tangent
+
+    stars = np.vstack([rows[np.isin(rows[:, 4:], moving).any(axis=1)]
+                       for family, rows, _ in groups if family == "tet10"])
+    xyz[first:] = target
+    trial = curved_midside_trial(xyz, stars, moving, chart)
+    for tag, at, _, _ in charts:
+        target[moving[at]-first] = _face_targets(model, tag, trial[at])
+    return moving
+
+
+def elevate(model, nodes, owners, support, witnesses, dimension, h):
+    """Classify edges on the lowest-dimensional carrier before any SDK mutation."""
+    sdk = model.mesh
+    first = max(nodes)+1
+    mid, by_owner, blocks = {}, defaultdict(list), []
+    for dim in range(1, dimension+1):
+        for _, tag in model.getEntities(dim):
+            ids, conn = sdk.getElementsByType((0, 1, 2, 4)[dim], tag)
+            if not len(ids):
+                continue
+            rows = []
+            for corners in conn.reshape(-1, dim+1).tolist():
+                row = corners.copy()
+                for i, j in EDGES[_FAMILY[dim]]:
+                    edge = tuple(sorted((corners[i], corners[j])))
+                    if edge not in mid:
+                        identifier = mid[edge] = first+len(mid)
+                        by_owner[dim, tag].append(identifier)
+                        owners[identifier] = [dim, tag]
+                    elif owners[mid[edge]][0] == dim and owners[mid[edge]][1] != tag:
+                        raise ValueError("Ambiguous shared edge carrier")
+                    row.append(mid[edge])
+                rows.append(row)
+            blocks.append((dim, tag, ids, np.array(rows)))
+
+    xyz = np.empty((first+len(mid), 3))
+    xyz[list(nodes)] = list(nodes.values())
+    a, b = np.array(list(mid)).T
+    straight = xyz[a] + .5*(xyz[b]-xyz[a])
+    target = straight.copy()
+    groups = []
+    for dim, tag, _, rows in blocks:
+        indices = np.asarray(by_owner[dim, tag], int)-first
+        if dim == 1 and witnesses:
+            target[rows[:, 2]-first] = witnesses["edges"][tag]["midpoints"]
+        if dim == 2 and len(indices):
+            target[indices] = _face_targets(model, tag, straight[indices])
+        if dim >= 2:
+            normal = None
+            if dim == 2:
+                normal = (witnesses["faces"][tag]["normals"] if witnesses else support["normals"][tag])
+                normal = np.broadcast_to(np.asarray(normal), (len(rows), 3))
+            groups.append((_FAMILY[dim], rows, normal))
+
+    alpha, steps, rejected = _backtrack(xyz, first, straight, target, groups, h)
+    redistributed = 0
+    if rejected:
+        moved = _redistribute(model, xyz, first, target, groups, rejected, owners,
+                              np.linalg.norm(xyz[a]-xyz[b], axis=1))
+        if len(moved):
+            changed = alpha < 1
+            changed[moved-first] = True
+            alpha, retries, _ = _backtrack(xyz, first, straight, target, groups, h, changed)
+            steps += retries
+            redistributed = len(moved)
+    # Record the actual carrier residual independently of the distance
+    # moved along the projection segment. A tangential move can stay on CAD.
+    damped = (alpha < 1) & np.any(target != straight, axis=1)
+    projected = {}
+    for (dim, tag), ids in by_owner.items():
+        if ids:
+            moved = np.asarray(ids)[damped[np.asarray(ids)-first]]
+            if len(moved):
+                if dim == 1:
+                    actual = model.getClosestPoint(1, tag, xyz[moved].ravel())[0].reshape(-1, 3)
+                else:
+                    actual = _face_targets(model, tag, xyz[moved])
+                projected.update(zip(moved.tolist(), actual.tolist()))
+            sdk.addNodes(dim, tag, ids, xyz[ids].ravel())
+            nodes.update(zip(ids, xyz[ids].tolist()))
+    if witnesses:
+        for dim, tag, _, rows in blocks:
+            if dim != 2:
+                continue
+            # Never ask OCC for a UV derivative at a collapsed endpoint.
+            # All Gauss points are strictly inside their reference triangle.
+            samples, _ = tri6_gauss_geometry(xyz[rows])
+            points, uv = _project(model, tag, samples.reshape(-1, 3))
+            if model.isInside(2, tag, uv, True) != len(points):
+                raise ValueError(f"Projected quadratic sample outside CAD trim on face {tag}")
+            face = witnesses["faces"][tag]
+            face["gauss_points"] = points.reshape(samples.shape).tolist()
+            face["gauss_normals"] = model.getNormal(tag, uv).reshape(samples.shape).tolist()
+    for dim, tag, _, _ in reversed(blocks):
+        sdk.removeElements(dim, tag)
+    for dim, tag, ids, rows in blocks:
+        sdk.addElementsByType(tag, (0, 8, 9, 11)[dim], ids, rows.ravel())
+    return {"steps": steps, "edges": len(mid), "redistributed": redistributed,
+            "factors": {int(i+first): float(alpha[i]) for i in np.flatnonzero(damped)},
+            "damped_projections": projected,
+            "targets": {int(i+first): target[i].tolist() for i in range(len(mid)) if owners[first+i][0] < 3}}

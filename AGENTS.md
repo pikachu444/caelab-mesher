@@ -2,7 +2,7 @@
 
 ## 저장소 역할과 소유 범위 (2026-12-14 통합 방향)
 
-- **정식 소유 범위**: `caelab-mesher`는 CAELab 툴체인의 **독립 CAD 메셔 백엔드**다(`STEP`/`BREP`/`IGES` → `MSH 4.1`, 품질·진단 보고서 JSON, CalculiX include 블록, C++20/OCCT 네이티브 커널).
+- **정식 소유 범위**: `caelab-mesher`는 CAELab 툴체인의 **독립 CAD 메셔 백엔드**다(`STEP`/`BREP`/`IGES` → `MSH 4.1` 또는 메타데이터를 동봉한 `MSH 2.2`, 품질·진단 보고서 JSON, CalculiX include 블록, C++20/OCCT 네이티브 커널).
 - **의존 경계**: Qt(`PySide6`/`PyQt`), `vtk`, Radioss 덱 계층, 호스트 전처리 애플리케이션(`caelab_prep`/`cae_core`)을 절대 import하거나 `pyproject.toml` 필수 의존성에 넣지 않는다. `tests/test_dependency_boundaries.py`가 계층 순서를 강제한다.
 - **4저장소 연결 구조**:
   - `caelab-mesher`: 독립 CAD 메셔 엔진 (`Stage 2` 추출 완료, `Apache-2.0`)
@@ -52,3 +52,11 @@
 - 원본과 시험 좌표의 연결을 함께 검증하고, 허용 변위와 CAD 곡선·인접 면 거리 및 변경 경계의 교차 검사를 유지한다. 고정 면이 품질을 제한하면 Stage 1–2에 원본 모서리와 면 정보를 돌려준다.
 - 공개 `mesh()`에서 호환 템플릿을 선택하지 않는다. 재현 작업에서만 `--allow-two-face-template`, `--ruled --allow-ruled-template`, 검증된 고급 설정 `structured_blocks=True, block_partition="revolved"`를 사용한다.
 - `tests/test_phase2_consolidation.py`의 고정 입력 비교, 강체 변환·세 배율 시험, 거부·복구와 명시적 선택 시험을 기존 의존 경계·금지 표식·CAD 재생성 시험과 함께 유지한다.
+
+## MESHER-GEN-05 Phase 3 / PR-C1
+
+- 공개 생성 범위는 정합 Tri3·Tet4와 Tri6·Tet10이다. 혼합 요소의 품질 평가와 솔버 순열 지원을 생성 가능 여부와 구분한다. 차수를 자동으로 낮추지 않는다.
+- `high_order_quality`는 저장된 이진 좌표로 Bernstein 계수의 부호를 정확히 판정한다. 가우스점 검사만으로 채택하지 않는다. 하한이 불확실하면 세분화하고 미결 상태에서는 게시하지 않는다.
+- 모든 차원에서 같은 무방향 모서리에는 하나의 중점 ID만 부여한다. 원본 CAD 투영, 감쇠, `tet_optimizer`의 곡면 재배치 뒤에는 변경점의 전체 스타와 저장 좌표를 재검증한다. CAD 잔차와 투영 목표까지의 거리를 구분해 보고한다.
+- MSH 2.2는 `mesh.msh22.meta.json`과 함께 `read_msh_package`로 다시 읽는다. 보고서에 두 파일의 해시를 포함한다. CalculiX는 명시한 Gmsh 형식으로 순열을 적용한 뒤 실제 include를 역변환해 ID와 연결, 부호를 다시 확인한다.
+- `tests/test_high_order_quality.py`, `tests/test_msh22_and_order2_pipeline.py`, 공개 계약 및 좌표 변환 시험을 함께 유지한다. 고차 표면의 국소 방향 증명과 연속 CAD 법선·전역 교차 증명을 구분한다.

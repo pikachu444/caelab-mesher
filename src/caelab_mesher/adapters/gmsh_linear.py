@@ -14,6 +14,7 @@ from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
 from .linear_controls import apply_seeds, resolve_controls
 from .occ_fans import mesh_fans
+from .quadratic_elevation import elevate
 from .occ_carriers import (
     acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
     projection_witnesses, samples,
@@ -326,16 +327,24 @@ def generate_linear(gmsh, request, preparation):
     nodes, owners = _restore(model, source, norm, frame, support)
     witnesses = projection_witnesses(model, nodes, support) if curvature else None
     support["wedges"] = planar_wedges(model, length=norm.diameter) if dimension == 3 else []
+    quadratic = request.get("order", 1) == 2
+    elevation = None
+    if quadratic:
+        elevation = elevate(model, nodes, owners, support, witnesses, dimension,
+                            norm.diameter*sizing["h_max_rel"])
     blocks = []
-    for d in range(2, dimension+1):
+    for d in range(1, dimension+1):
         for _, tag in model.getEntities(d):
             types, groups, connectivity = model.mesh.getElements(d, tag)
-            if list(types) != [2 if d == 2 else 4] or not len(groups[0]):
+            if d == 1 and tag in support["collapsed"] and not len(types):
+                continue
+            expected = (15, 8, 9, 11) if quadratic else (15, 1, 2, 4)
+            if list(types) != [expected[d]] or not len(groups[0]):
                 raise ValueError(f"Missing simplex coverage on entity {(d, tag)}")
             blocks.append({"dimension": d, "entity_tag": tag, "ids": groups[0].tolist(),
-                           "connectivity": connectivity[0].reshape(-1, d+1).tolist()})
+                           "connectivity": connectivity[0].reshape(len(groups[0]), -1).tolist()})
     gmsh.write(str(Path(request["output_dir"]) / "mesh.msh"))
     return {"schema_version": 1, "backend": {"name": "gmsh", "version": gmsh.__version__, "threads": 1},
             "support": support, "preparation": preparation, "sdk_quality": quality,
-            "optimization": optimization,
+            "optimization": optimization, "elevation": elevation,
             "nodes": nodes, "node_entities": owners, "blocks": blocks, "witnesses": witnesses}

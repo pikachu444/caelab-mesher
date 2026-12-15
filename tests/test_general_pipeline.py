@@ -27,7 +27,7 @@ def request_data(tmp_path):
     {"dimension": True}, {"dimension": 1}, {"dimension": 2}, {"dimension": 2, "strategy": "tet"},
     {"dimension": 2, "strategy": "quad-dominant"}, {"strategy": "tri"}, {"strategy": "hex-dominant"},
     {"strategy": "other"}, {"interfaces": "independent"}, {"interfaces": "unknown"},
-    {"order": 2}, {"order": False}, {"order": 3}, {"msh_version": "2.2"}, {"msh_version": "4.0"},
+    {"order": False}, {"order": 3}, {"msh_version": "4.0"},
     {"dimension": 2, "strategy": "tri", "calculix": True}, {"calculix": 1}, {"seed": -1},
     {"budget": 0}, {"declared_unit": "m"}, {"declared_unit": "ft"}, {"sizing": Sizing(h_min_rel=.1)},
     *({"sizing": replace(Sizing(), **{key: x})} for key in vars(Sizing())
@@ -83,7 +83,8 @@ def test_cancel_and_backend_failure(request_data, monkeypatch, capsys):
 def test_invalid_cli_json(capsys, arguments):
     assert cli.main(["mesh", *arguments]) == 2
     captured = capsys.readouterr()
-    assert json.loads(captured.out)["error"]["code"] == "invalid_request"
+    expected = "unsupported_profile" if "--order" in arguments else "invalid_request"
+    assert json.loads(captured.out)["error"]["code"] == expected
 
 
 def _cli(*args):

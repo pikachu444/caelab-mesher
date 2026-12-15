@@ -12,13 +12,21 @@ controls that took effect and the elements that failed the chosen screen.
 Every published mesh still passes the linear geometry, signed quality, topology
 and saved-asset checks. A stricter profile can block publication.
 
+[GEN-05 PR-C1](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
+adds signed quadratic checks on the saved Tri6 and Tet10 maps and on the
+rounded C3D10 include. The screen uses the minimum corner and Gauss SJ,
+the minimum sampled SICN and the whole-cell Bernstein lower bound.
+Length, altitude, aspect, angle, skew and warpage use the corner skeleton.
+Mixed quadratic families have standalone certificates. Their generation
+and solver admission remain separate work.
+
 ## Feature-to-stage mapping
 
 | Workflow | PR-A implemented | Phase 2 engine and follow-up work | Phase 3 queue | Downstream responsibility |
 |---|---|---|---|---|
 | Geometry cleanup and shared perimeters | Stage 1 validates entity tags and records crease and lock sets. Stage 2 shares and checks ordered traces. | Virtual edge toggle, zone cuts, cleanup and reversible defeaturing with ancestry and clearance checks | Propagate labels through hybrid partitions | Preprocessor picks entities and previews changes |
 | CAD controls and batch scenarios | Stages 1–2 resolve `MeshControls`, size cones, exact edge divisions, curvature and washer fields on planar and OCC charts | Re-resolve changed topology, protected local remeshing | Structured washer rows, quad fronts, hex cores and layer transitions | Preprocessor control tree and saved selections, workbench batch scheduling |
-| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | PR-B1 implements Stage 4 `reconstruct_cavity` and `fix_quality` for Tet4, including flips, insertion, untangling and chart-constrained barrier smoothing | Mixed-family generation and curved P2/Q2 Gauss and Bernstein certification | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
+| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | PR-B1 implements Stage 4 `reconstruct_cavity` and `fix_quality` for Tet4, including flips, insertion, untangling and chart-constrained barrier smoothing | PR-C1 implements quadratic Gauss and Bernstein certification. Mixed-family generation remains open. | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
 | Interfaces and export | One conformal CAD complex, opposite interface uses, MSH 4.1, optional C3D4 read-back and bound reports | PR-B1 protects each oriented material skin and shared interface through every transaction | Prove matching high-order traces and mixed transitions | Hosts resolve application identities and solver-specific sets |
 
 [PR-B1 for GEN-04](https://github.com/pikachu444/caelab-mesher/issues/10)

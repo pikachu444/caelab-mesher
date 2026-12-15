@@ -10,7 +10,7 @@ Written from the CalculiX CrunchiX user's manual (input deck format):
   most 16 entries per line, continuing on following lines when required.
 
 Gmsh and CalculiX share the corner node order of the linear tetrahedron,
-hexahedron and wedge, so connectivity is written in the given order.
+hexahedron and wedge. Pass gmsh_type to permute quadratic midsides.
 """
 from __future__ import annotations
 
@@ -30,6 +30,26 @@ _CCX = {
     (11, 3, 2, 10): "C3D10",
     (17, 3, 2, 20): "C3D20",
     (18, 3, 2, 15): "C3D15",
+}
+
+# Each tuple lists zero-based Gmsh slots in CalculiX order. References:
+# Gmsh manual 10.2 and CCX shape10tet, shape20h, shape15w. Coordinates
+# below are in CCX order, corresponding one-for-one to the slots listed.
+# 10: (0,0,0) (1,0,0) (0,1,0) (0,0,1) (.5,0,0) (.5,.5,0) (0,.5,0)
+#     (0,0,.5) (.5,0,.5) (0,.5,.5)
+# 20: (-1,-1,-1) (1,-1,-1) (1,1,-1) (-1,1,-1)
+#     (-1,-1, 1) (1,-1, 1) (1,1, 1) (-1,1, 1)
+#     (0,-1,-1) (1,0,-1) (0,1,-1) (-1,0,-1)
+#     (0,-1, 1) (1,0, 1) (0,1, 1) (-1,0, 1)
+#     (-1,-1,0) (1,-1,0) (1,1,0) (-1,1,0)
+# 15: (0,0,-1) (1,0,-1) (0,1,-1) (0,0,1) (1,0,1) (0,1,1)
+#     (.5,0,-1) (.5,.5,-1) (0,.5,-1) (.5,0,1) (.5,.5,1) (0,.5,1)
+#     (0,0,0) (1,0,0) (0,1,0)
+CCX_ORDER = {
+    4: tuple(range(4)), 5: tuple(range(8)), 6: tuple(range(6)),
+    11: (*range(8), 9, 8),
+    17: (*range(8), 8, 11, 13, 9, 16, 18, 19, 17, 10, 12, 14, 15),
+    18: (*range(6), 6, 9, 7, 12, 14, 13, 8, 10, 11),
 }
 
 
@@ -101,31 +121,36 @@ def ccx_node_block(ids, coordinates, *, spaces=False):
     return text, parsed
 
 
-def ccx_element_block(ids, connectivity, *, spaces=False):
-    """Return element lines: element number followed by its node numbers."""
+def ccx_element_block(ids, connectivity, *, spaces=False, gmsh_type=None):
+    """Return data lines. Without a Gmsh type the caller supplies solver order."""
     ids = _integers(ids, "Element IDs")
     nodes = _integers(connectivity, "Element node IDs")
     if ids.ndim != 1 or nodes.ndim != 2 or len(nodes) != len(ids) or nodes.shape[1] < 1:
         raise ValueError("Expected one connectivity row per element ID")
+    if gmsh_type is not None:
+        order = CCX_ORDER.get(gmsh_type)
+        if order is None or len(order) != nodes.shape[1]:
+            raise ValueError("Incompatible CalculiX element type and width")
+        nodes = np.ascontiguousarray(nodes[:, order])
     separator = ", " if spaces else ","
     if nodes.shape[1] + 1 <= ENTRIES_PER_LINE:
         text = _native_rows(ids, nodes, spaces)
-        if text is not None:
-            if any(len(line) > LINE_WIDTH for line in text.splitlines()):
-                raise ValueError("An element line exceeds the CalculiX line width")
+        if text is not None and all(len(line) <= LINE_WIDTH for line in text.splitlines()):
             return text
     out = []
     for identifier, row in zip(ids, nodes):
         entries = [str(int(identifier)), *map(str, row.tolist())]
-        for start in range(0, len(entries), ENTRIES_PER_LINE):
-            chunk = entries[start:start + ENTRIES_PER_LINE]
-            line = separator.join(chunk)
-            if start + ENTRIES_PER_LINE < len(entries):
-                line += ","
-            if len(line) > LINE_WIDTH:
-                raise ValueError("An element line exceeds the CalculiX line width")
+        start = 0
+        while start < len(entries):
+            end = min(start + ENTRIES_PER_LINE, len(entries))
+            while True:
+                line = separator.join(entries[start:end]) + ("," if end < len(entries) else "")
+                if len(line) <= LINE_WIDTH:
+                    break
+                end -= 1
             out.append(line + "\n")
+            start = end
     return "".join(out)
 
 
-__all__ = ["FIELD_WIDTH", "ccx_element_block", "ccx_node_block", "format_real"]
+__all__ = ["CCX_ORDER", "FIELD_WIDTH", "ccx_element_block", "ccx_node_block", "format_real"]

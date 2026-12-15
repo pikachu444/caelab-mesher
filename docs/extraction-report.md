@@ -1,5 +1,40 @@
 # CONS-02 extraction report
 
+## Post-extraction development · MESHER-GEN-05
+
+[PR-C1](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
+adds three locally authored modules. The numerical layer derives quadratic
+shape functions, exact signs and subdivision in `high_order_quality.py`.
+The existing `tet_optimizer.py` accepts a surface chart callback for a
+constrained midside trial. The adapter layer owns OCC elevation in
+`quadratic_elevation.py` and neutral ASCII conversion in `msh_writer.py`.
+No SDK enters the numerical layer. The implementation uses the published
+[Bernstein method](https://gmsh.info/doc/preprints/gmsh_curved_preprint.pdf),
+[Gmsh format and node definitions](https://gmsh.info/doc/texinfo/gmsh.html#MSH-file-format)
+and [CalculiX documentation](https://www.dhondt.de/ccx_2.23.pdf).
+No solver implementation or new dependency was imported. The original
+extraction inventory below remains a historical snapshot.
+
+**Interoperability checks, 2026-12-15.** With Gmsh 4.15.2 on Windows the
+periodic cylinder had 17,865 nodes, 147 Line3, 3,654 Tri6 and 10,565 Tet10
+elements plus two point elements. The SDK reopened the same ordered
+connectivity in 4.1 and 2.2. The two neutral reader results matched exactly
+apart from the wire version. The SDK's decimal reader differed from the
+neutral reader by up to $2.23\times10^{-16}$ in both files.
+
+WSL Ubuntu's CalculiX 2.21 completed separate static input checks for
+asymmetric C3D10, C3D15 and C3D20 cells. Each used a fixed lower face and
+a unit nodal load on the opposite side. The test used the first node on
+the upper side in Gmsh order. Each reference row was right-multiplied by
+`[[1.7, .12, .31], [.13, 1.2, -.2], [.03, -.4, 2.3]]` then translated by
+`[2, 7, 5]`. A separate job included the public
+pipeline's `mesh.inp` from a 12 × 7 × 4 STEP box at relative size 0.16
+with 326 C3D10 elements and 693 nodes. The fixed end was at $x=0$. Under
+a unit axial load on node 7, the reported axial displacement was
+$4.993531\times10^{-5}$ for $E=210000$ and $\nu=0.3$. These local
+checks establish input compatibility for the tested blocks. They do not
+qualify a material model or a production analysis.
+
 ## Post-extraction development · MESHER-GEN-04
 
 [PR-B1](general-mesher-architecture.md#phase-2--one-optimizer-and-retirement-of-special-routes)
@@ -158,10 +193,19 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, variable-curvature SDK sizing, automatic and fixed washer counts, measured annulus refinement and invalid constraints. |
 | `test_mesh_complex.py`, `test_tet_optimizer.py` | Labelled Tet4 incidence, atomic edits, legacy callers, analytic gradients, chart constraints, invariance and local optimization. |
 | `test_phase2_consolidation.py` | Nine legacy entry points, signed trials, stable IDs under rotation and scale, reference and CAD rejection, compatibility-only dispatch. |
+| `test_high_order_quality.py` | Seven quadratic bases, exact algebraic signs, false positives, adaptive bounds, reference permutations and coordinate transforms. |
+| `test_msh22_and_order2_pipeline.py` | Ownership and group round trips, shared-edge elevation, singular CAD charts, backtracking, C3D10 read-back and sidecar tampering. |
 | `test_general_pipeline.py`, `test_invariance_laws.py` | API and CLI publication, optional strict screening, asset reopening, transport and independent transformed CAD regeneration, including controlled traces. |
 | `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
+
+**PR-C1 verification, 2026-12-15.** The final full `python -m pytest -q`
+runs collected 793 cases each. Windows reported
+`786 passed, 7 skipped in 603.40s (0:10:03)`. WSL Ubuntu reported
+`782 passed, 11 skipped in 579.19s (0:09:39)`. Both skipped six Netgen
+checks and one recovery archive check. WSL also skipped four optional
+native kernel checks. The dependency and provenance gates passed unchanged.
 
 **PR-B2 verification, 2026-12-15.** Both full `python -m pytest -q` runs
 collected 750 cases, including 60 new consolidation cases. Windows passed
