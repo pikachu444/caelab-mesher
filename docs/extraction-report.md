@@ -137,7 +137,7 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_base_modules.py`, `test_geometry_helpers.py`, `test_msh_worker.py`, `test_cli_and_cad_helpers.py` | Unit tests for rewritten helpers. |
 | `test_native_kernels.py` | Native results agree with NumPy (finite-difference gradient for `tet_penalty`). |
 | `test_reports.py` | Every seed label reopens, tampering is detected, tar streaming works, persisted identifiers are unchanged. |
-| `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, normalized CAD fields, measured washer refinement and invalid constraints. |
+| `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, variable-curvature SDK sizing, automatic and fixed washer counts, measured annulus refinement and invalid constraints. |
 | `test_general_pipeline.py`, `test_invariance_laws.py` | API and CLI publication, optional strict screening, asset reopening, transport and independent transformed CAD regeneration, including controlled traces. |
 | `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |

@@ -95,6 +95,11 @@ caelab-mesher mesh domain.step -o screened --controls-file controls.json --crite
 caelab-mesher reopen --verify-assets screened
 ```
 
+Omit `circumferential_divisions` on a washer to select an even segment count
+from the rim's turning and chord limits. An explicit count remains fixed and
+can fail verification. Global curvature rules also refine local high-curvature
+regions through Gmsh's curvature sizing.
+
 `MeshRequest.criteria` accepts `general_linear`, `radioss_explicit`, `calculix_structural`,
 a frozen `QualityCriteria` or its JSON object. Use `--criteria-file profile.json` for a
 custom profile. Inspect `summary.criteria_evaluation` for the mean penalty (lower is
@@ -137,7 +142,7 @@ curved CAD regeneration, saved edge counts, CLI errors and verified reopening.
 
 | Repository | Owned Scope | Current Status |
 |---|---|---|
-| **caelab-mesher** (this repo) | Qt-free, host-free standalone CAD mesher, recovery reopen CLI, and C++20/OCCT kernels | **Stage 2 active** (`PR #2`, Apache-2.0, `PRIVATE`) |
-| `caelab-prep` | Canonical shared CAE core, desktop preprocessor GUI, solver gates, adoption & Undo | Active (`PR #102` merged) |
-| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO, Windows bundle | Active (`PR #151` merged) |
-| Upstream equivalence reference repo | Original-product equivalence benchmarks, `RESTORED_DERIVED` & oracle records | Transitioning to reference role (`Stage 3A` pending) |
+| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 1 PR #8 merged. GEN-03 PR-A adds `MeshControls` and `QualityCriteria`. |
+| `caelab-prep` | Shared CAE core, desktop preprocessor GUI, solver gates, adoption and undo | PR #106 merged. Consumes the public `caelab-mesher` package. |
+| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO and Windows bundle | PR #151 merged. |
+| Upstream equivalence reference repo | Original-product equivalence benchmarks and reference records | Stage 3A PR #31 merged. |

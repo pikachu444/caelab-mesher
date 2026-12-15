@@ -5,6 +5,7 @@ import numpy as np
 
 from ..errors import MesherError
 from ..reconstruction.dimensionless_core import sizing_envelope
+from ..reconstruction.mesh_controls import MeshControls
 
 
 def acute_sectors(model, support):
@@ -92,7 +93,7 @@ def samples(model, dim, tag):
     return points, float(np.median(np.abs(curvature))) if len(curvature) else 0.
 
 
-def _size_constraints(support, sizing, curvature, controls, turn):
+def _size_constraints(support, sizing, curvature, controls):
     h = sizing["h_max_rel"]
     caps, floors, slopes, sources = {}, {}, {}, {}
 
@@ -112,7 +113,7 @@ def _size_constraints(support, sizing, curvature, controls, turn):
             for child in support[("vertices", "edges", "trims", "regions")[dim]][tag]:
                 constrain(dim-1, abs(child), cap, floor, slope)
 
-    for spec in controls.entity_sizing if controls else ():
+    for spec in controls.entity_sizing:
         slope = spec.gradation or sizing["gradation"]
         for tag in spec.entity_tags:
             constrain(spec.dimension, tag, spec.h_max_rel, spec.h_min_rel or 0., slope)
@@ -126,24 +127,12 @@ def _size_constraints(support, sizing, curvature, controls, turn):
     limits = {}
     for (dim, tag), k in curvature.items():
         key = dim, tag
-        requested_turn = math.inf
-        chord = sizing["deviation_over_h"]
-        for spec in controls.curvature if controls else ():
-            if spec.entity_tags is not None and (dim != spec.dimension or tag not in spec.entity_tags):
-                continue
-            if spec.max_angle_deg is not None:
-                requested_turn = min(requested_turn, math.radians(spec.max_angle_deg))
-            if spec.min_elements_per_circle is not None:
-                requested_turn = min(requested_turn, 2*math.pi/spec.min_elements_per_circle)
-            if spec.chord_over_h is not None:
-                chord = min(chord, spec.chord_over_h)
-            limits[f"{dim}:{tag}"] = {"turn_rad": min(requested_turn, turn, 5*chord),
-                                      "chord_over_h": chord,
-                                      "requested_turn_rad": requested_turn if math.isfinite(requested_turn) else None}
-        local_turn = min(requested_turn, turn, 5*chord)
+        local_turn, chord, requested = controls.curvature_limits(sizing["deviation_over_h"], key)
+        limits[f"{dim}:{tag}"] = {"turn_rad": local_turn, "chord_over_h": chord,
+                                  "requested_turn_rad": requested}
         cap = sizing_envelope(h, curvature=float(f"{k*support['diameter']:.10g}"),
                               epsilon=h*chord, theta_max=local_turn,
-                              h_min=None if controls else sizing["h_min_rel"])
+                              h_min=None if applied is not None else sizing["h_min_rel"])
         slope = slopes.get(key, sizing["gradation"])
         constrain(dim, tag, cap, 0., slope)
         cone(dim, tag, cap, slope)
@@ -155,9 +144,19 @@ def _size_constraints(support, sizing, curvature, controls, turn):
         applied["entity_gradation"] = {f"{d}:{t}": v for (d, t), v in slopes.items()}
         for washer in applied["washers"]:
             edge = washer["edge_tag"]
+            cap = caps[1, edge]
+            limit = limits[f"1:{edge}"]
+            spec = controls.washers[washer["control_index"]]
+            try:
+                count = spec.resolved_divisions(washer["radius_rel"], cap, limit["turn_rad"],
+                                                limit["chord_over_h"])
+            except ValueError as exc:
+                raise MesherError("invalid_request", str(exc), {"edge": edge}) from exc
+            washer["circumferential_divisions"] = count
+            applied["edge_divisions"][edge]["divisions"] = count
             width = washer["width_rel"]
             floor = floors.get((1, edge), sizing["h_min_rel"] or 0.)
-            target = max(floor, min(caps.get((1, edge), h), width/washer["layers"]))
+            target = max(floor, min(cap, width/washer["layers"]))
             slope = slopes.get((1, edge), sizing["gradation"])
             washer["target_rel"] = target
             cone(1, edge, target, slope, width)
@@ -167,8 +166,9 @@ def _size_constraints(support, sizing, curvature, controls, turn):
 def configure_sizing(gmsh, support, sizing, curvature, controls=None):
     """Apply the same normalized constraints to polygonal and OCC charts."""
     h = sizing["h_max_rel"]
-    turn = min(.10, 5*sizing["deviation_over_h"])
-    caps, floors, sources = _size_constraints(support, sizing, curvature, controls, turn)
+    controls = controls or MeshControls()
+    global_turn, _, _ = controls.curvature_limits(sizing["deviation_over_h"])
+    caps, floors, sources = _size_constraints(support, sizing, curvature, controls)
     fields = gmsh.model.mesh.field
     cones = []
     for (cap, slope, width), entities in sorted(sources.items()):
@@ -208,7 +208,7 @@ def configure_sizing(gmsh, support, sizing, curvature, controls=None):
         fields.setNumbers(field, "FieldsList", cones)
         fields.setAsBackgroundMesh(field)
     gmsh.option.setNumber("Mesh.MeshSizeMin", lower)
-    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", math.ceil(2*math.pi/turn) if curvature else 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", math.ceil(math.tau/global_turn) if curvature else 0)
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeMax", h)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)

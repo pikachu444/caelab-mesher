@@ -98,7 +98,7 @@ chords. All lengths below are normalized unless explicitly identified as physica
 | `EdgeDivisionControl` | Nonempty `edge_tags`. Supply exactly one of `divisions` (integer at least 1) or positive `h_rel`. Compute $n=\max(1,\operatorname{roundEven}((\ell/L)/h_{\rm rel}))$ using OCC arc length $\ell$. `uniform` requires unit bias. `progression` and `bump` take a positive factor along the CAD parametrization. |
 | `EntitySizingControl` | Dimension 2 or 3 and nonempty `entity_tags`. Positive `h_max_rel`, optional positive `h_min_rel` no greater than the cap, optional positive `gradation`. Propagate caps, floors and slopes through the boundary to vertices. On shared entities take the smallest cap, highest floor and tightest incident slope. Reject an empty interval. |
 | `CurvatureControl` | Omit both selectors for a global rule, or provide tags and dimension 1 or 2. Specify at least one of `max_angle_deg` in $(0,90]$, integer `min_elements_per_circle` at least 3, or positive `chord_over_h`. Global and local rules intersect. Flat supports add no curvature term. |
-| `WasherControl` | Specify `edge_tags`, one or both inclusive positive radius bounds, or their intersection. An explicitly named edge must be circular even if filtered out. Default circumference 16 segments (minimum 6), one or more layers, default width $0.5R$. An empty radius selection is recorded as an empty match list. |
+| `WasherControl` | Specify `edge_tags`, one or both inclusive positive radius bounds, or their intersection. An explicitly named edge must be circular even if filtered out. Omit `circumferential_divisions` or use JSON `null` for automatic even spacing. An explicit integer must be at least 6. Use one or more layers, default width $0.5R$. An empty radius selection is recorded as an empty match list. |
 | `FeatureProtectionControl` | `feature_angle_deg` in $(0,180)$, default 30. Each `locked_entities` pair names a vertex, edge or face. The original CAD topology remains fixed. Record locks and protected edges, and exclude protected edge chains from optional acute-sector redistribution. |
 
 **One chain per edge.** The [Gmsh mesh API](https://gmsh.info/doc/texinfo/gmsh.html#Namespace-gmsh_002fmodel_002fmesh)
@@ -117,6 +117,12 @@ $$
 \theta=\min(0.10,5\eta,\pi\,\mathrm{maxAngle}/180,2\pi/N),\qquad
 u=\min(H,\hat h_{\rm entity},\sqrt{8H\eta/K},\theta/K).
 $$
+
+Apply the same turning formula first to global rules alone. For curved CAD
+set [Gmsh curvature sizing](https://gmsh.info/doc/texinfo/gmsh.html#Specifying-mesh-element-sizes)
+(`Mesh.MeshSizeFromCurvature`) to $\lceil 2\pi/\theta_{\rm global}\rceil$.
+This lets the SDK reduce spacing where local curvature exceeds the sampled
+median. Tagged rules tighten only their selected supports and shared traces.
 
 The square root follows from the second-derivative interpolation estimate
 $K\ell^2/8$ in normalized coordinates. The extra turning cap reserves margin for
@@ -146,9 +152,27 @@ circle in its plane is the absolute radial offset, so the field has concentric
 level sets. Unstructured triangles can cross a level set. No CAD split or
 fixed count of aligned rows is implied. The report lists each matched tag,
 incident faces, radius, width, effective step and circumference count under
-`support.applied_controls.washers`. For a circular arc with $n$ equal intervals,
-the exact sag is $R(1-\cos(\pi/n))$. A coarse count such as 16 can violate
-a tight deviation requirement. The job then fails without changing the count.
+`support.applied_controls.washers`.
+
+**Automatic circumference.** Reserve each matched edge before sizing to catch
+conflicts. Wait for incident face and region caps to reach the edge. Let $u_e$
+be its final relative cap and $\eta_e,\theta_e$ its chord and turning limits.
+For $n$ equal segments the normalized sag is
+$\hat R(1-\cos(\pi/n))=2\hat R\sin^2(\pi/(2n))$. Invert the sine form to
+avoid cancellation at small angles. The smallest even count satisfying both
+the turn and sag budgets is
+
+$$
+\theta_s=4\arcsin\sqrt{\min(1,\eta_e u_e/(2\hat R))},\qquad
+n=2\max\left(3,\left\lceil\frac{\pi}{\min(\theta_e,\theta_s)}\right\rceil\right).
+$$
+
+All terms are invariant under proper similarities. For $u_e=0.1\hat R$,
+$\eta_e=0.02$ and $\theta_e=0.1$ rad, this gives 64 segments. The request
+retains `null` and the applied controls record the resolved integer. Verification
+recomputes the count and checks the saved chain and sampled sag. An explicit
+integer, even or odd, stays fixed. A coarse count such as 16 fails the default
+turning budget without publishing a mesh.
 
 **Protection.** At nine interior curve parameters evaluate oriented CAD face
 normals for each distinct pair in a common region, including the sign of the

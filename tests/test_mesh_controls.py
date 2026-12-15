@@ -55,6 +55,8 @@ def test_schema_round_trip():
     lambda: CurvatureControl(min_elements_per_circle=2), lambda: CurvatureControl(max_angle_deg=91),
     lambda: WasherControl(), lambda: WasherControl((), .1), lambda: WasherControl((1,), .2, .1),
     lambda: WasherControl((1,), layers=True), lambda: WasherControl((1,), circumferential_divisions=5),
+    lambda: WasherControl((1,), circumferential_divisions=True),
+    lambda: WasherControl((1,), circumferential_divisions=16.),
     lambda: FeatureProtectionControl(180), lambda: FeatureProtectionControl(20, ((3, 2),)),
     lambda: FeatureProtectionControl(20, ((1, 2), (1, 2))),
     lambda: FeatureProtectionControl(20, ((0, False),)), lambda: MeshControls(protection={}),
@@ -130,6 +132,121 @@ def _through_hole(gmsh, path, s, rotation):
         gmsh.write(str(path))
     finally:
         gmsh.finalize()
+
+
+@pytest.mark.parametrize("rule,expected", [
+    (CurvatureControl(max_angle_deg=3.), math.radians(3.)),
+    (CurvatureControl(min_elements_per_circle=90), math.tau/90),
+    (CurvatureControl(chord_over_h=.009), .045),
+])
+def test_global_and_local_turn_limits(rule, expected):
+    local = CurvatureControl((7,), 1, max_angle_deg=1.)
+    controls = MeshControls(curvature=(local, rule))
+    assert controls.curvature_limits(.02)[0] == pytest.approx(expected)
+    assert controls.curvature_limits(.02, (2, 7))[0] == pytest.approx(expected)
+    assert controls.curvature_limits(.02, (1, 7))[0] == pytest.approx(math.radians(1.))
+    assert controls.curvature_limits(.004)[0] == pytest.approx(.02)
+
+
+@pytest.mark.gmsh
+def test_global_curvature_refines_variable_curvature_trace(gmsh_sdk, tmp_path):
+    path = tmp_path/"ellipse.brep"
+    gmsh_sdk.initialize(readConfigFiles=False)
+    try:
+        gmsh_sdk.option.setNumber("General.Terminal", 0)
+        gmsh_sdk.model.add("chart")
+        gmsh_sdk.model.occ.addDisk(0, 0, 0, 2, 1)
+        gmsh_sdk.model.occ.synchronize()
+        gmsh_sdk.write(str(path))
+    finally:
+        gmsh_sdk.finalize()
+
+    def trace(name, controls):
+        request = MeshRequest(path, tmp_path/name, dimension=2, strategy="tri", declared_unit="mm",
+                              sizing=Sizing(.02), controls=controls)
+        result = mesh(request)
+        support = json.loads(result.report_path.read_text())["support"]
+        data = read_msh(result.mesh_path)
+        xyz = dict(zip(data["nodes"]["ids"], data["nodes"]["coordinates"]))
+        block, = [b for b in data["blocks"] if b["dimension"] == 1]
+        edge = block["entity_tag"]
+        # Hold the median-based cap constant to isolate local SDK sizing at the tips.
+        assert support["entity_caps_rel"][f"1:{edge}"] == request.sizing.h_max_rel
+        points = np.array([xyz[a] for a, _ in block["connectivity"]])
+        return np.linalg.norm(np.roll(points, -1, axis=0)-points, axis=1)/support["diameter"]
+
+    baseline = trace("baseline", None)
+    rule = CurvatureControl(min_elements_per_circle=100)
+    refined = trace("refined", MeshControls(curvature=(rule,)))
+    assert len(refined) > len(baseline)
+    assert np.percentile(refined, 10) < .8*np.percentile(baseline, 10)
+    assert refined.max() == pytest.approx(baseline.max(), rel=.02)
+
+
+def test_washer_auto_count_uses_final_cap_and_rechecks_evidence():
+    from dataclasses import asdict
+    from caelab_mesher.adapters.occ_carriers import _size_constraints
+
+    spec = WasherControl((7,))
+    assert spec.circumferential_divisions is None
+    # A tight incident face cap makes chord error the active constraint.
+    radius, cap = .1, .001
+    controls = MeshControls(entity_sizing=(EntitySizingControl(2, (1,), cap),), washers=(spec,))
+    loop = {"control_index": 0, "edge_tag": 7, "radius_rel": radius, "incident_faces": [1],
+            "circumferential_divisions": None, "width_rel": .05, "layers": 1}
+    support = {"diameter": 1., "trims": {1: [7]}, "edges": {7: [1, 1]},
+               "applied_controls": {"washers": [loop], "edge_divisions": {7: {"divisions": None}}}}
+    sizing = asdict(Sizing())
+    caps, *_ = _size_constraints(support, sizing, {(1, 7): 1/radius}, controls)
+    assert caps[1, 7] == cap
+    count = loop["circumferential_divisions"]
+    assert count > 64 and count % 2 == 0
+    assert radius*(1-math.cos(math.pi/count)) <= .02*cap < radius*(1-math.cos(math.pi/(count-2)))
+    options = {"controls": controls.to_dict(), "sizing": sizing}
+    support["entity_caps_rel"] = {f"{d}:{t}": value for (d, t), value in caps.items()}
+    support = json.loads(json.dumps(support))
+    _verify_controls(support, {7: range(count)}, options)
+    applied = support["applied_controls"]
+    applied["washers"][0]["circumferential_divisions"] = count-2
+    applied["edge_divisions"]["7"]["divisions"] = count-2
+    with pytest.raises(ValueError, match="washer division count"):
+        _verify_controls(support, {7: range(count-2)}, options)
+
+
+@pytest.mark.gmsh
+def test_default_washer_regeneration_and_fixed_coarse_rejection(gmsh_sdk, tmp_path):
+    spec = WasherControl(min_radius_rel=.09, max_radius_rel=.11, layers=4, width_over_radius=.35)
+    for i, (s, rotation) in enumerate([(1., None), *((s, ROTATIONS[2]) for s in SCALES)]):
+        path = tmp_path/f"hole{i}.brep"
+        _through_hole(gmsh_sdk, path, s, rotation)
+        request = MeshRequest(path, tmp_path/f"auto{i}", declared_unit="mm", controls=MeshControls(washers=(spec,)))
+        result = mesh(request)
+        report = json.loads(result.report_path.read_text())
+        assert report["options"]["controls"]["washers"][0]["circumferential_divisions"] is None
+        support = report["support"]
+        applied = support["applied_controls"]
+        lines = {b["entity_tag"]: b["connectivity"] for b in read_msh(result.mesh_path)["blocks"]
+                 if b["dimension"] == 1}
+        assert len(applied["washers"]) == 2
+        for loop in applied["washers"]:
+            edge = loop["edge_tag"]
+            n = loop["circumferential_divisions"]
+            assert n == 64 and len(lines[edge]) == applied["edge_divisions"][str(edge)]["divisions"] == n
+            assert lines[edge][0][0] == lines[edge][-1][1]
+            cap = support["entity_caps_rel"][f"1:{edge}"]
+            assert math.tau/n <= .1
+            assert loop["radius_rel"]*(1-math.cos(math.pi/n)) <= request.sizing.deviation_over_h*cap
+        assert result.summary["max_sampled_deviation_over_h"] <= request.sizing.deviation_over_h
+        if i == 0:
+            baseline = result.summary
+        else:
+            _compare_regeneration(result.summary, baseline, i)
+    coarse = replace(spec, circumferential_divisions=16)
+    output = tmp_path/"coarse"
+    with pytest.raises(MesherError) as exc:
+        mesh(replace(request, output=output, controls=MeshControls(washers=(coarse,))))
+    assert exc.value.code == "verification_failed"
+    assert not output.exists()
 
 
 def _annulus(mesh_path, support, loop):

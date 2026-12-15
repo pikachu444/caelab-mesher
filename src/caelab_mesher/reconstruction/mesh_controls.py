@@ -1,5 +1,6 @@
 """CAD tags refer to the conformalized import. All length ratios use its diameter."""
 from dataclasses import dataclass
+import math
 
 from ._schema import Record, array, finite
 
@@ -110,7 +111,7 @@ class WasherControl(Record):
     edge_tags: tuple[int, ...] | None = None
     min_radius_rel: float | None = None
     max_radius_rel: float | None = None
-    circumferential_divisions: int = 16
+    circumferential_divisions: int | None = None
     layers: int = 1
     width_over_radius: float = .5
     _arrays = {"edge_tags": None}
@@ -126,9 +127,22 @@ class WasherControl(Record):
         if (self.min_radius_rel is not None and self.max_radius_rel is not None
                 and self.min_radius_rel > self.max_radius_rel):
             raise ValueError("Reversed radius range")
-        _integer("circumferential_divisions", self.circumferential_divisions, 6)
+        if self.circumferential_divisions is not None:
+            _integer("circumferential_divisions", self.circumferential_divisions, 6)
         _integer("layers", self.layers, 1)
         _positive("width_over_radius", self.width_over_radius)
+
+    def resolved_divisions(self, radius_rel, cap_rel, turn_rad, chord_over_h):
+        """Keep explicit counts. Otherwise bound both turn and circular chord sag."""
+        if self.circumferential_divisions is not None:
+            return self.circumferential_divisions
+        # sag/R = 2 sin²(turn/4). Invert without subtracting nearly equal numbers.
+        ratio = chord_over_h*cap_rel/(2*radius_rel)
+        chord_turn = 4*math.asin(math.sqrt(min(1., ratio)))
+        bound = min(turn_rad, chord_turn)
+        if bound <= 0 or math.pi/bound > (2**31-2)//2:
+            raise ValueError("Automatic washer division count outside SDK range")
+        return 2*max(3, math.ceil(math.pi/bound))
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,3 +186,19 @@ class MeshControls(Record):
         _unique("entity size", ((c.dimension, t) for c in self.entity_sizing for t in c.entity_tags))
         _unique("curvature selector", ((c.dimension, t) for c in self.curvature for t in c.entity_tags or (None,)))
         _unique("washer selector", self.washers)
+
+    def curvature_limits(self, deviation_over_h, entity=None):
+        """Intersect global rules and any matching local rules for (dimension, tag)."""
+        requested = math.inf
+        chord = deviation_over_h
+        for spec in self.curvature:
+            if spec.entity_tags is not None and (
+                    entity is None or entity[0] != spec.dimension or entity[1] not in spec.entity_tags):
+                continue
+            if spec.max_angle_deg is not None:
+                requested = min(requested, math.radians(spec.max_angle_deg))
+            if spec.min_elements_per_circle is not None:
+                requested = min(requested, math.tau/spec.min_elements_per_circle)
+            if spec.chord_over_h is not None:
+                chord = min(chord, spec.chord_over_h)
+        return min(.10, 5*chord, requested), chord, requested if math.isfinite(requested) else None

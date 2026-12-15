@@ -1,7 +1,7 @@
 """Neutral incidence, geometry and signed quality checks on serialized simplices."""
 from collections import Counter
 from itertools import combinations
-from math import asin, ceil, radians
+from math import asin, ceil, radians, tau
 
 import numpy as np
 
@@ -185,10 +185,16 @@ def _verify_controls(support, lines, options):
         if (tag in expected or not loop["incident_faces"] or radius <= 0
                 or (spec.edge_tags is not None and tag not in spec.edge_tags)
                 or (spec.min_radius_rel is not None and radius < spec.min_radius_rel)
-                or (spec.max_radius_rel is not None and radius > spec.max_radius_rel)
-                or loop["circumferential_divisions"] != spec.circumferential_divisions):
+                or (spec.max_radius_rel is not None and radius > spec.max_radius_rel)):
             raise ValueError(f"Inconsistent washer evidence on curve {tag}")
-        expected[tag] = spec.circumferential_divisions
+        cap = support["entity_caps_rel"][f"1:{tag}"]
+        turn, chord, _ = controls.curvature_limits(options["sizing"]["deviation_over_h"], (1, tag))
+        count = spec.resolved_divisions(radius, cap, turn, chord)
+        if loop["circumferential_divisions"] != count:
+            raise ValueError(f"Inconsistent washer division count on curve {tag}")
+        if tau/count > turn:
+            raise ValueError(f"Washer divisions exceed turning budget on curve {tag}")
+        expected[tag] = count
     if set(map(int, seeds)) != set(expected):
         raise ValueError("Inconsistent controlled edge inventory")
     for tag, count in expected.items():

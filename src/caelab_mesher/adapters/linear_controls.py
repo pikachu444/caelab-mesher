@@ -66,7 +66,9 @@ def resolve_controls(model, support, norm, controls):
     def seed(tag, n, distribution, bias, length):
         if tag in seeds or tag in support["collapsed"]:
             raise MesherError("invalid_request", "Conflicting or collapsed CAD trace", {"edge": tag})
-        if not 1 <= n < 2**31-1:
+        # A matched automatic washer reserves the edge until sizing has
+        # propagated all face and region caps to its trace.
+        if n is not None and not 1 <= n < 2**31-1:
             raise MesherError("invalid_request", "Division count outside SDK range", {"edge": tag})
         seeds[tag] = {"divisions": n, "distribution": distribution, "bias": bias, "arc_length_rel": length}
 
