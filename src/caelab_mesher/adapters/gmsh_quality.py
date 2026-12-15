@@ -7,6 +7,11 @@ from itertools import combinations
 
 import numpy as np
 
+from ..reconstruction.linear_quality import (
+    HEX_CORNERS as _HEX_CORNERS, PYRAMID_BASE as _PYRAMID_BASE,
+    TET_CORNERS as _TET_CORNERS, WEDGE_CORNERS as _WEDGE_CORNERS,
+)
+
 
 _TRI = ((0, 1, 2),)
 _QUAD = ((0, 1, 2, 3),)
@@ -20,12 +25,6 @@ FAMILIES = {2: ("tri3", _TRI), 3: ("quad4", _QUAD), 4: ("tet4", _TET),
             9: ("tri6", _TRI), 11: ("tet10", _TET), 16: ("quad8", _QUAD),
             17: ("hex20", _HEX)}
 
-_TET_CORNERS = ((0, 1, 2, 3), (1, 0, 3, 2), (2, 0, 1, 3), (3, 0, 2, 1))
-_HEX_CORNERS = ((0, 1, 3, 4), (1, 2, 0, 5), (2, 3, 1, 6), (3, 0, 2, 7),
-                (4, 7, 5, 0), (5, 4, 6, 1), (6, 5, 7, 2), (7, 6, 4, 3))
-_WEDGE_CORNERS = ((0, 1, 2, 3), (1, 2, 0, 4), (2, 0, 1, 5),
-                  (3, 5, 4, 0), (4, 3, 5, 1), (5, 4, 3, 2))
-_PYRAMID_BASE = ((0, 1, 3, 4), (1, 2, 0, 4), (2, 3, 1, 4), (3, 0, 2, 4))
 _CORNERS = {_TET: _TET_CORNERS, _HEX: _HEX_CORNERS, _WEDGE: _WEDGE_CORNERS,
             _PYRAMID: _PYRAMID_BASE}
 

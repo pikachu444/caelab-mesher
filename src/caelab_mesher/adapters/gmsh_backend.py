@@ -157,6 +157,14 @@ class GmshBackend:
             raise GmshBackendError("invalid_request", "timeout must be finite and positive")
         self.timeout = float(timeout)
 
+    def generate_linear(self, source, output_dir, *, dimension, sizing, seed, cancel_event=None):
+        """Run the normalized, conformal simplex profile in a fresh SDK process."""
+        work, captured, digest = self._capture(Path(source), output_dir, cancel_event)
+        request = {"source_kind": "linear_cad", "source": str(captured),
+                   "output_dir": str(work), "dimension": dimension, "sizing": sizing, "seed": seed}
+        result = self._run(request, work, cancel_event)
+        return result, captured, digest, work / "mesh.msh"
+
     def generate(self, source_path, output_dir, mesh_size, *, dimension=3, cancel_event=None,
                  interface_policy="preserve", local_sizes=None, minimum_mesh_size=None,
                  expected_coordinate_length_unit=None, curvature_points=0, size_gradient=None,

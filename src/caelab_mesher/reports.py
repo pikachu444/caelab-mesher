@@ -44,6 +44,7 @@ AUDIT_RESUME_SCHEMA = "rea-pyramid-free-audit-resume-v1"
 ASSEMBLY_JOB_SCHEMA = "independent-pyramid-free-v1"
 TET_HEX_FORMAT = "caelab-tet4-to-hex8"
 CAD_MESH_FORMAT = "caelab-cad-mesh"
+LINEAR_SCHEMA = "caelab-linear-mesh-v1"
 # A completed stream writer records its mesh under the pending name; the audit
 # that follows renames the same bytes to the final name.
 PENDING_MESH, FINAL_MESH = "mesh-unverified.msh", "mesh.msh"
@@ -243,6 +244,43 @@ def _json_digest(value):
                                      allow_nan=False).encode("utf8")).hexdigest()
 
 
+def write_linear_report(folder, report):
+    """The canonical report is also the relative-path manifest. Hash its exact bytes."""
+    path = Path(folder) / "report.json"
+    path.write_bytes(json.dumps(dict(report, schema=LINEAR_SCHEMA), sort_keys=True,
+                                separators=(",", ":"), allow_nan=False).encode("utf8"))
+    digest = sha256_file(path)
+    path.with_name("manifest.sha256").write_bytes((digest + "\n").encode("ascii"))
+    return digest
+
+
+def _linear_assets(source, folder, name, data, verify):
+    path = source.label(name)
+    if (not isinstance(data, dict) or data.get("schema") != LINEAR_SCHEMA
+            or data.get("accepted") is not True or data.get("stage") != "complete"
+            or data.get("length_unit") not in ("mm", "cm", "m")
+            or not isinstance(data.get("summary"), dict) or not isinstance(data.get("options"), dict)):
+        _fail("Invalid linear mesh report.", path)
+    table = data.get("assets")
+    cad = _basename(data.get("source_cad"), "source CAD", path)
+    required = {cad, "mesh.msh"}
+    if data["options"].get("calculix"):
+        required.add("mesh.inp")
+    if (not isinstance(table, dict) or set(table) != required
+            or table[cad] != data.get("source_sha256")):
+        _fail("Incomplete linear mesh manifest.", path)
+    for file, value in table.items():
+        _hex(value, file, path)
+    if not verify:
+        return []
+    digest = _json_digest(data)
+    detached = hashlib.sha256((digest + "\n").encode("ascii")).hexdigest()
+    if (source.digest(name) != digest
+            or source.digest(_join(folder, "manifest.sha256")) != detached):
+        raise PrepError("candidate_changed", "The report or detached digest changed.", {"path": path})
+    return [_verify(source, folder, file, file, expected, path) for file, expected in sorted(table.items())]
+
+
 def _sibling_report(source, folder):
     name = _join(folder, "report.json")
     return source.read_json(name) if source.exists(name) else None
@@ -296,7 +334,13 @@ def _reopen(source, name, data, verify_assets):
         stage = data.get("stage") if isinstance(data.get("stage"), str) else None
         accepted = data.get("accepted") if isinstance(data.get("accepted"), bool) else None
 
-    if kind == "pyramid_free_report":
+    if ((isinstance(data, dict) and data.get("schema") == LINEAR_SCHEMA)
+            or (name == _join(folder, "report.json") and source.exists(_join(folder, "manifest.sha256")))):
+        kind = "linear_mesh_report"
+        assets = _linear_assets(source, folder, name, data, verify_assets)
+        checks = ["schema", "asset_table"] + (["detached_digest", "asset_digests"] if verify_assets else [])
+
+    elif kind == "pyramid_free_report":
         seed, accepted, checks, bindings, digests = _pyramid_free_report(data, path)
         if verify_assets and accepted is True:
             for role, file in (("msh", "mesh.msh"), ("source", bindings["source"]), ("seed", bindings["seed"])):

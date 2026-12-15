@@ -1,0 +1,266 @@
+"""Worker-only simplex generation on OCC supports and exact polygonal charts."""
+import math
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from ..reconstruction.dimensionless_core import normalization, sizing_envelope
+from .gmsh_quality import inspect_mesh_quality
+from .gmsh_wedge import planar_wedges
+from .occ_fans import mesh_fans
+from .occ_carriers import (
+    acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
+    projection_witnesses, samples,
+)
+
+
+def _basis(p):
+    """Orient by diameter-scale chords, resolving indistinguishable ties by CAD ID."""
+    def longest(v):
+        lengths = np.linalg.norm(v, axis=1)
+        i = np.flatnonzero(lengths >= lengths.max() - 1e-10)[0]
+        if lengths[i] <= 0:
+            raise ValueError("Degenerate support frame")
+        return v[i] / lengths[i]
+
+    chords = p - p[0]
+    first = longest(chords)
+    third = longest(np.cross(first, chords))
+    return np.stack((first, np.cross(third, first), third))
+
+
+def _chart(model, dimension, sizing):
+    tags = [[int(t) for _, t in model.getEntities(d)] for d in range(4)]
+    vertices, edges, faces, solids = tags
+    if not faces or (dimension == 3 and not solids):
+        raise ValueError("Missing CAD support for requested dimension")
+    if not solids and len(faces) > 1:
+        raise ValueError("Unimprinted multi-patch sheets require a shared trace proof")
+    lines = [t for t in edges if model.getType(1, t) == "Line"]
+    planes = [t for t in faces if model.getType(2, t) == "Plane"]
+
+    def boundary(dim, tag):
+        return [int(t) for _, t in model.getBoundary([(dim, tag)], combined=False, oriented=True)]
+
+    links = {t: boundary(1, t) for t in edges}
+    wires = {t: model.occ.getCurveLoops(t)[1] for t in faces}
+    shells = {t: model.occ.getSurfaceLoops(t)[1] for t in solids}
+    owners = {t: boundary(3, t) for t in solids}
+    if solids and {abs(f) for uses in owners.values() for f in uses} != set(faces):
+        raise ValueError("Unowned CAD surface")
+    areas = [model.occ.getMass(2, t) for t in faces]
+    centers = [model.occ.getCenterOfMass(2, t) for t in faces]
+    normals = {t: model.getNormal(t, [0., 0.]).tolist() for t in planes}
+    points = np.array([model.getValue(0, t, []) for t in vertices])
+    # STEP round-tripping can leave a positive residual arc length on a
+    # collapsed parameter line. Never classify an ordinary closed circle by size.
+    collapsed = [t for t in edges if model.getType(1, t) == "Unknown" and len(set(links[t])) == 1]
+    probes = [points.reshape(-1, 3)]
+    curvature = {}
+    for dim, tags, flat in ((1, edges, lines), (2, faces, planes)):
+        for t in tags:
+            if t in flat or (dim == 1 and t in collapsed):
+                continue
+            pts, curvature[dim, t] = samples(model, dim, t)
+            probes.append(pts)
+    norm = normalization(np.vstack(probes), areas=areas, centers=centers)
+    # Remove sub-resolution import noise in *intrinsic*, unit-diameter space.
+    # The restored nodes are checked against the original planes and measures.
+    # Reserve at most a quarter of the carrier allowance for vertex rounding.
+    allowance = min(1e-7, sizing["deviation_over_h"]) * sizing["h_max_rel"]
+    if any(model.occ.getMass(1, t)/norm.diameter > allowance for t in collapsed):
+        raise ValueError("Unresolved closed trace exceeds the CAD carrier allowance")
+    if allowance <= 4*np.finfo(float).eps:
+        raise ValueError("Insufficient coordinate precision for the requested carrier tolerance")
+    decimals = max(9, math.ceil(-math.log10(allowance/4)))
+    support = {"centroid": norm.centroid, "diameter": norm.diameter,
+               "diameter_method": "sampled_occ_support" if curvature else "polyhedral_vertices",
+               "lines": lines, "planes": planes, "collapsed": collapsed,
+               "vertices": dict(zip(vertices, points.tolist())), "edges": links,
+               "trims": {t: boundary(2, t) for t in faces},
+               "loop_counts": {t: len(loops) for t, loops in wires.items()},
+               "areas": dict(zip(faces, areas)), "centers": dict(zip(faces, centers)),
+               "normals": normals, "regions": owners,
+               "volumes": {t: model.occ.getMass(3, t) for t in solids}}
+    support["sectors"] = acute_sectors(model, support)
+    if curvature:
+        return norm, _basis(norm.normalize(np.vstack(probes))), support, curvature
+    support["chart_decimals"] = decimals
+    frame = _basis(norm.normalize(points))
+    local = np.round(norm.normalize(points) @ frame.T, decimals=decimals)
+    local[local == 0] = 0.
+    model.add("normalized")
+    geo = model.geo
+    for t, point in zip(vertices, local):
+        geo.addPoint(*point, tag=t)
+    for t, ends in links.items():
+        geo.addLine(*map(abs, ends), tag=t)
+    # Synchronize the normalized support before the SDK fits plane charts.
+    geo.synchronize()
+    for t, loops in wires.items():
+        boundaries = [geo.addCurveLoop(list(map(int, loop)), reorient=True) for loop in loops]
+        geo.addPlaneSurface(boundaries, tag=t)
+    if dimension == 3:
+        for t, loops in shells.items():
+            geo.addVolume([geo.addSurfaceLoop(list(map(int, loop))) for loop in loops], tag=t)
+    geo.synchronize()
+    return norm, frame, support, curvature
+
+
+def _restore(model, source, norm, frame, support):
+    """Retain original entity tags and physical CAD metadata on the exported MSH."""
+    entities = []
+    nodes = {}
+    owners = {}
+    for dim, tag in model.getEntities():
+        ids, xyz, _ = model.mesh.getNodes(dim, tag)
+        physical = norm.restore(xyz.reshape(-1, 3) @ frame)
+        nodes.update(zip(ids, physical))
+        owners.update((int(i), [dim, tag]) for i in ids)
+        entities.append((dim, tag, ids, physical, model.mesh.getElements(dim, tag)))
+    model.setCurrent(source)
+    edges = {abs(e) for f in support.get("radial_faces", ()) for e in support["trims"][f]}
+    vertices = {v for e in edges for v in support["edges"][e]}
+    for dim, tag, ids, xyz, _ in entities:
+        if len(ids):
+            # Restore the exact trim before testing the adjacent UV domains.
+            # Even sub-tolerance rounding can put a rim just outside a trim.
+            if dim == 0 and tag in vertices:
+                xyz[:] = model.getValue(0, tag, [])
+            elif dim == 1 and tag in edges:
+                xyz[:] = model.getClosestPoint(1, tag, xyz.ravel())[0].reshape(-1, 3)
+            model.mesh.addNodes(dim, tag, ids, xyz.ravel())
+    for dim, tag, _, _, (types, groups, connectivity) in entities:
+        for typ, ids, conn in zip(types, groups, connectivity):
+            if dim == 2:
+                if typ != 2:
+                    raise ValueError("Unexpected surface family")
+                rows = conn.reshape(-1, 3)
+                oriented = oriented_triangles(model, tag, rows, nodes)
+                conn = oriented.ravel()
+            model.mesh.addElementsByType(tag, typ, ids, conn)
+    return {int(i): p.tolist() for i, p in nodes.items()}, owners
+
+
+def _occ_chart(gmsh, path, norm, frame, support):
+    model = gmsh.model
+    gmsh.write(str(path))
+    model.add("normalized")
+    gmsh.option.setNumber("Geometry.OCCScaling", 1/norm.diameter)
+    top = model.occ.importShapes(str(path))
+    gmsh.option.setNumber("Geometry.OCCScaling", 1.)
+    model.occ.translate(top, *(-np.asarray(norm.centroid)/norm.diameter))
+    axis = Rotation.from_matrix(frame).as_rotvec()
+    angle = np.linalg.norm(axis)
+    if angle:
+        model.occ.rotate(top, 0., 0., 0., *(axis/angle), angle)
+    model.occ.synchronize()
+    # Transforming shared OCC entities can reassign their tags. Reimport
+    # the normalized shape in traversal order when that happens, without
+    # quantizing a singular chart's pole or seam parameters.
+    retagged = any({t for _, t in model.getEntities(d)} != set(support[name])
+                   for d, name in enumerate(("vertices", "edges", "trims", "regions")))
+    if retagged or not support["collapsed"]:
+        gmsh.write(str(path))
+        if not support["collapsed"]:
+            _canonical_coefficients(path)
+        model.remove()
+        model.add("canonical")
+        model.occ.importShapes(str(path))
+        model.occ.synchronize()
+    for dim, name in ((1, "edges"), (2, "trims"), (3, "regions")):
+        actual = {t: [abs(b) for _, b in model.getBoundary([(dim, t)], combined=False)]
+                  for _, t in model.getEntities(dim)}
+        if actual != {t: list(map(abs, uses)) for t, uses in support[name].items()}:
+            raise ValueError("Normalized OCC chart changed carrier incidence")
+
+
+def _canonical_coefficients(path):
+    """Quantize analytic data of the SDK's private unit-diameter BREP copy.
+
+    Leave topology, tolerances and spline knots/weights intact. The original
+    import remains authoritative for all incidence and projection checks.
+    """
+    lines = path.read_text(encoding="ascii").splitlines()
+    if "Locations 0" not in lines or not any(line.startswith("CASCADE Topology V1,") for line in lines):
+        return
+    # Only rewrite complete, single-line analytic records from this format.
+    # A spline, a location transform or an unfamiliar encoding keeps the
+    # entire copy at OCC precision, including all related edge parameters.
+    widths = {"Curve2ds": {"1": 5, "2": 8, "3": 9},
+              "Curves": {"1": 7, "2": 14, "3": 15},
+              "Surfaces": {"1": 13, "2": 14}}
+
+    def rounded(line):
+        values = [round(float(item), 10) for item in line.split()]
+        return " ".join(str(x or 0.) for x in values)
+
+    for i, line in enumerate(lines):
+        if line.startswith(("Curves ", "Surfaces ", "Curve2ds ")):
+            section, count = line.split()
+            stop = i + 1 + int(count)
+            records = lines[i+1:stop]
+            for j, row in enumerate(records, i+1):
+                fields = row.split()
+                if not fields or widths[section].get(fields[0]) != len(fields):
+                    return
+                kind, data = row.split(maxsplit=1)
+                lines[j] = kind + " " + rounded(data)
+        elif line == "Ve":
+            lines[i+2] = rounded(lines[i+2])
+        elif line == "Ed":
+            j = i+2
+            while j < len(lines) and lines[j].strip() != "0":
+                fields = lines[j].split()
+                if not fields or fields[0] not in ("1", "2", "3"):
+                    return
+                lines[j] = " ".join(fields[:-2]) + " " + rounded(" ".join(fields[-2:]))
+                j += 1
+            if j == len(lines):
+                return
+    path.write_text("\n".join(lines)+"\n", encoding="ascii")
+
+
+def generate_linear(gmsh, request, preparation):
+    model = gmsh.model
+    source = model.getCurrent()
+    dimension, sizing = request["dimension"], request["sizing"]
+    norm, frame, support, curvature = _chart(model, dimension, sizing)
+    h = sizing_envelope(sizing["h_max_rel"], h_min=sizing["h_min_rel"])
+    optimization = {"Mesh.Optimize": 1, "Mesh.OptimizeNetgen": 0, "Mesh.OptimizeThreshold": .5}
+    for option, value in optimization.items():
+        gmsh.option.setNumber(option, value)
+    for key, value in (("MeshSizeMin", h), ("MeshSizeMax", h), ("RandomSeed", request["seed"]),
+                       ("SaveAll", 1), ("Binary", 0), ("MshFileVersion", 4.1)):
+        gmsh.option.setNumber("Mesh." + key, value)
+    if curvature:
+        _occ_chart(gmsh, Path(request["output_dir"])/"support.brep", norm, frame, support)
+        lower = configure_sizing(gmsh, support, sizing, curvature)
+        mesh_fans(gmsh, support, sizing, lower)
+    grade_acute_traces(model, support["sectors"])
+    model.mesh.generate(dimension)
+    if dimension == 3 and support.get("radial_faces"):
+        # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
+        # Revisit the volume cavities with the same fixed-boundary optimizer.
+        optimization["volume_iterations"] = 3
+        model.mesh.optimize("", niter=optimization["volume_iterations"])
+    quality = inspect_mesh_quality(gmsh)
+    if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
+        raise ValueError("Nonpositive SDK quality on normalized mesh")
+    nodes, owners = _restore(model, source, norm, frame, support)
+    witnesses = projection_witnesses(model, nodes, support) if curvature else None
+    support["wedges"] = planar_wedges(model, length=norm.diameter) if dimension == 3 else []
+    blocks = []
+    for d in range(2, dimension+1):
+        for _, tag in model.getEntities(d):
+            types, groups, connectivity = model.mesh.getElements(d, tag)
+            if list(types) != [2 if d == 2 else 4] or not len(groups[0]):
+                raise ValueError(f"Missing simplex coverage on entity {(d, tag)}")
+            blocks.append({"dimension": d, "entity_tag": tag, "ids": groups[0].tolist(),
+                           "connectivity": connectivity[0].reshape(-1, d+1).tolist()})
+    gmsh.write(str(Path(request["output_dir"]) / "mesh.msh"))
+    return {"schema_version": 1, "backend": {"name": "gmsh", "version": gmsh.__version__, "threads": 1},
+            "support": support, "preparation": preparation, "sdk_quality": quality,
+            "optimization": optimization,
+            "nodes": nodes, "node_entities": owners, "blocks": blocks, "witnesses": witnesses}

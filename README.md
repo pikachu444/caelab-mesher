@@ -27,6 +27,57 @@ python tools/build_native.py --occt --occt-prefix ... # also occt_volume, precis
 
 Each wrapper falls back to NumPy when the kernel library is missing. To use a library from somewhere else, set `CAELAB_MESHER_NATIVE_LIBRARY` to its path.
 
+## Generate a linear mesh (Phase 1)
+
+```console
+caelab-mesher mesh domain.step --output run --h-max-rel 0.04 --calculix
+caelab-mesher mesh sheet.brep --unit cm --output skin --dimension 2 --strategy tri
+caelab-mesher reopen --verify-assets run
+```
+
+```python
+from pathlib import Path
+from caelab_mesher.pipeline import MeshRequest, Sizing, mesh
+
+result = mesh(MeshRequest(Path("domain.step"), Path("run-api"),
+                          sizing=Sizing(.04, .02, .25), calculix=True))
+print(result.mesh_path, result.report_path, result.manifest_sha256)
+```
+
+Use a **new directory** for each run. The linear elements can follow planar or curved
+OCC geometry, including circular holes, periodic faces, cones and fillets. Use a
+single free patch, a solid skin or conformal solids. Use `tri` for dimension 2
+and `auto` or `tet` for dimension 3. STEP and IGES import in millimetres. BREP
+requires the actual coordinate unit (`mm`, `cm` or `m`). The worker preserves that unit.
+Independent interfaces, dominant families, order 2, MSH 2.2
+publication and surface includes return errors.
+
+The maximum target is `h_max_rel` times the intrinsic diameter. On curved CAD the
+diameter uses sampled support points. Curvature and turning caps reduce the
+target locally, with distance fields for gradation. `h_min_rel` bounds the field.
+Collapsed chart endpoints use a finite size floor. For periodic ruled patches
+with a single tip, the worker connects graded rings to one physical vertex.
+The report lists explicitly meshed patches in `support.radial_faces`.
+The worker projects the restored mesh onto the original CAD and checks the normal
+at every triangle centroid. `deviation_over_h` limits sampled chord and facet
+deviation. The node residual limit is also capped at 1e-7. Both ratios use the
+entity size cap, which can exceed the local SDK field near a pole. These samples
+do not certify the entire surface. The optional integer `budget` limits the published top-dimensional
+element count. A progress callback receives `(stage, completed, 6)`. Cancellation
+accepts a predicate or event and raises `pipeline.CancelledError`, a `MesherError`.
+
+Success publishes the captured CAD, ASCII 4.1 `mesh.msh`, optional C3D4 `mesh.inp`,
+canonical `report.json` and detached `manifest.sha256`. The report contains the sorted
+asset hashes. Keep the returned digest separately to identify the original package.
+Acceptance covers the [Phase 1 checks](docs/general-mesher-architecture.md#phase-1--one-pipeline-and-dimensionless-core).
+Review `summary.missed_benchmark_targets` for release percentile failures.
+`summary.cad_angle_limits` records the raw SJ, ceiling and attainment at each
+proven acute corner. The 0.025 floor still applies to all other corners and to SICN.
+
+`mesh` prints one JSON object on stdout and progress on stderr. Exit codes are
+0 for publication, 2 for invalid or unsupported requests, 3 for geometry or
+verification failure, 4 for backend or resource failure and 130 for cancellation.
+
 ## Reopen saved reports
 
 ```bash
