@@ -109,16 +109,18 @@ def fill_edge_stars(points, tetrahedra, triangles, *, deadline, max_insertions=3
                     moving = np.r_[free, new]
                     xyz[new] = center
                     trials = _trial(xyz, all_cells, moving, {}, _FLOORS, check)
-                    if trials is None:
-                        continue
-                    positions, _ = next(trials)
-                    xyz[moving] = positions
-                    relaxed = True
-                    try:
-                        quality, volumes = _quality_and_volume(xyz, all_cells)
-                        passing = np.all(quality >= _FLOORS)
-                    except ValueError:
-                        passing = False
+                    for positions, _ in trials or ():
+                        xyz[moving] = positions
+                        relaxed = True
+                        try:
+                            quality, volumes = _quality_and_volume(xyz, all_cells)
+                            passing = np.all(quality >= _FLOORS)
+                        except ValueError:
+                            passing = False
+                        if passing:
+                            break
+                        # The next trial starts from the same failed center.
+                        xyz[free], xyz[new] = original[free], center
                 if not passing or not isclose(fsum(volumes), fsum(v[np.r_[ring, around]]),
                                                rel_tol=1.e-12, abs_tol=0.):
                     if relaxed:

@@ -51,7 +51,8 @@ def _reproject(model, ids, original, candidate, tet, protected=()):
     cells = tet[mask[tet].any(axis=1)]
     trial = candidate.copy()
     trial[nodes] = original[nodes]
-    for xyz, params in _trial(trial, cells, nodes, charts, FLOORS, lambda: None):
+    trials = _trial(trial.copy(), cells, nodes, charts, FLOORS, lambda: None)
+    for xyz, params in trials or ():
         if not all(charts[n].inside(params[n]) for n in nodes):
             continue
         if any(np.any(np.diff([params[n][0] if n in params else u

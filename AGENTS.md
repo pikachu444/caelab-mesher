@@ -45,3 +45,10 @@
 - `reconstruction/tet_optimizer.py`에서만 국소 개선 순서와 채택 기준을 관리한다. `fix_quality`와 `reconstruct_cavity`의 선택은 현재 배열의 0 기반 행 번호다. 품질 요약의 1 기반 ID와 구별한다.
 - 3차원 CAD 작업에서는 원래 좌표로 복원하기 전에 정규화된 체적 내부만 개선한다. CAD 표면과 영역 간 공유면을 고정하고 보고서의 `certification.optimization.stage4`를 저장 메시와 대조한다.
 - `tests/test_mesh_complex.py`, `tests/test_tet_optimizer.py`에서 연산자, 취소, 해석 미분, 좌표 변환과 기존 네 진입점을 검증한다. 공개 파이프라인과 재생성 시험의 허용 오차를 유지한다.
+
+## MESHER-GEN-04 Track 1 / PR-B2 · Phase 2 완료
+
+- 9개 기존 진입점의 통합 상태는 설계 문서 1절에 기록한다. 스타 순서와 충돌 색칠, 제약 최적화, 부호 품질, 트랜잭션은 `tet_optimizer`, `linear_quality`, `mesh_complex`에서 관리한다. 동점은 안정적인 ID로 판정하고 길이는 국소 모서리 길이 또는 곡선 호 길이로 정규화한다.
+- 원본과 시험 좌표의 연결을 함께 검증하고, 허용 변위와 CAD 곡선·인접 면 거리 및 변경 경계의 교차 검사를 유지한다. 고정 면이 품질을 제한하면 Stage 1–2에 원본 모서리와 면 정보를 돌려준다.
+- 공개 `mesh()`에서 호환 템플릿을 선택하지 않는다. 재현 작업에서만 `--allow-two-face-template`, `--ruled --allow-ruled-template`, 검증된 고급 설정 `structured_blocks=True, block_partition="revolved"`를 사용한다.
+- `tests/test_phase2_consolidation.py`의 고정 입력 비교, 강체 변환·세 배율 시험, 거부·복구와 명시적 선택 시험을 기존 의존 경계·금지 표식·CAD 재생성 시험과 함께 유지한다.

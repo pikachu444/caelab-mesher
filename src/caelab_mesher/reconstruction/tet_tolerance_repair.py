@@ -11,8 +11,11 @@ import math
 from time import monotonic
 import numpy as np
 from .meshing_process import check_cancelled
-from .tet_seed_smoothing import tet_corner_quality, tet_quality
-from .tet_topology_repair import _complex, _connectivity, _quality_and_volume
+from .linear_quality import tet_trial_quality
+from .mesh_complex import TetComplex, _connectivity, _quality_and_volume
+from .tet_optimizer import (
+    _cross, inside_reference_ball as _inside_reference_ball, maximin_trial, ranked_defects,
+)
 
 
 @dataclass(frozen=True)
@@ -35,24 +38,6 @@ def _indices(values, count, name):
     if raw.ndim != 1 or raw.dtype.kind not in 'iu' or raw.min() < 0 or raw.max() >= count:
         raise ValueError(f'Invalid {name} node IDs')
     return np.unique(raw).astype(np.int64)
-
-
-def _inside_reference_ball(positions, reference, radius):
-    """Round an excess inward using the actual stored physical coordinates."""
-    result = np.array(positions, dtype=float, copy=True)
-    delta = result - reference
-    length = np.linalg.norm(delta, axis=1)
-    outside = length > radius
-    if np.any(outside):
-        # Adding a tiny displacement to a large coordinate can undo a one-ULP
-        # shrink of the displacement itself. Leave a coordinate-scale margin
-        # only for points that actually exceed the requested ball.
-        magnitude = np.maximum(np.max(np.abs(reference[outside]), axis=1),
-                               np.max(np.abs(result[outside]), axis=1))
-        margin = 16 * np.finfo(float).eps * np.maximum(magnitude, radius)
-        target = np.maximum(0., radius - margin)
-        result[outside] = reference[outside] + delta[outside] * (target / length[outside])[:, None]
-    return result
 
 
 def repair_tet_boundary_tolerance(points, tetrahedra, triangles, *,
@@ -106,15 +91,15 @@ def repair_tet_boundary_tolerance(points, tetrahedra, triangles, *,
         raise ValueError('Input boundary already exceeds the requested original-reference tolerance')
     if maximum_displacement > 0 and not callable(cad_distances):
         raise ValueError('Positive tolerance requires exact trimmed CAD distance queries')
+    mesh = TetComplex(original, tets, boundary_faces=skin, reference_points=reference,
+                      locked_vertices=protected)
+    reference = mesh.reference_points
     initial, before_volume = _quality_and_volume(original, tets)
     reference_volume = (before_volume if np.array_equal(original, reference)
                         else _quality_and_volume(reference, tets)[1])
-    _complex(tets, skin)
     floors = np.array((minimum_sj, minimum_sicn))
-    constraint_floors = floors[[0, 0, 0, 0, 1]]
-    bad = np.flatnonzero(np.any(initial < floors, axis=1))
-    bad = bad[np.argsort((initial[bad] / floors).min(axis=1))]
-    xyz = original.copy()
+    bad = ranked_defects(tets, initial, floors)
+    xyz = mesh.points
     permitted_mask = np.zeros(len(xyz), bool)
     permitted_mask[permitted] = True
     stats = dict(method='bounded joint curve-node and interior-star regularization',
@@ -136,103 +121,46 @@ def repair_tet_boundary_tolerance(points, tetrahedra, triangles, *,
             raise _BudgetExpired
 
     if maximum_displacement > 0 and len(bad):
-        from scipy.optimize import minimize
-
         def repair_row(badrow):
+            nonlocal xyz
             check_budget()
-            if np.all(tet_quality(xyz[tets[[badrow]]]) >= floors):
+            if np.all(tet_trial_quality(xyz[tets[[badrow]]]) >= floors):
                 return
-            boundary = [int(n) for n in tets[badrow] if permitted_mask[n]]
-            interior = [int(n) for n in tets[badrow] if not fixed[n]]
+            boundary = sorted(int(n) for n in tets[badrow] if permitted_mask[n])
+            interior = sorted(int(n) for n in tets[badrow] if not fixed[n])[:max_interior_nodes]
             if not interior or not boundary:
                 return
-            initial_interior = interior.copy()
-            previous = {}
-            for _ in range(max_interior_nodes):
+            while len(interior) <= max_interior_nodes:
                 check_budget()
                 selected = interior + boundary
-                rows = np.flatnonzero(np.isin(tets, selected).any(axis=1))
+                rows = mesh.star_rows(selected)
                 if len(rows) > max_affected_tets:
                     break
                 cells = tets[rows]
-                origin = xyz[interior].mean(axis=0)
-                scale = float(np.max(np.abs(xyz[cells] - origin)))
-                local = (xyz[cells] - origin) / scale
-                masks = [cells == n for n in selected]
-
-                def unpack(flat):
-                    z = flat.reshape(-1, 3)
-                    positions = xyz[selected].copy()
-                    positions[:len(interior)] = origin + scale * z[:len(interior)]
-                    positions[len(interior):] = reference[boundary] + maximum_displacement * z[len(interior):]
-                    return positions
-
-                def values(flat):
+                positions, iterations, success = maximin_trial(
+                    xyz, cells, selected, floors, check_budget,
+                    reference=reference, boundary=boundary, radius=maximum_displacement)
+                trial = xyz[cells]
+                for node, position in zip(selected, positions):
+                    trial[cells == node] = position
+                quality = tet_trial_quality(trial)/floors
+                score = float(quality.min())
+                shift = float(np.linalg.norm(positions[len(interior):]-reference[boundary], axis=1).max())
+                stats["trials"].append(dict(round=round_index, seed=int(badrow), interior_nodes=interior.copy(),
+                    boundary_nodes=boundary.copy(), affected_tets=len(rows), minimum_ratio=score,
+                    boundary_shift=shift, iterations=iterations, converged=success))
+                publish("optimizing")
+                if shift <= maximum_displacement and score >= 1.:
                     check_budget()
-                    for mask, point in zip(masks, unpack(flat)):
-                        local[mask] = (point - origin) / scale
-                    return tet_corner_quality(local) / constraint_floors
-
-                x0 = np.vstack(((xyz[interior] - origin) / scale,
-                                (xyz[boundary] - reference[boundary]) / maximum_displacement)).ravel()
-                starts = [x0]
-                if previous:
-                    guess = x0.reshape(-1, 3).copy()
-                    for i, node in enumerate(interior):
-                        if node in previous:
-                            guess[i] = (previous[node] - origin) / scale
-                    starts.append(guess.ravel())
-                tri = xyz[tets[badrow][fixed[tets[badrow]]]]
-                if len(tri) == 3:
-                    normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
-                    normal /= np.linalg.norm(normal)
-                    if normal @ (xyz[initial_interior[0]] - tri.mean(axis=0)) < 0:
-                        normal = -normal
-                    extent = np.max(np.linalg.norm(tri - tri.mean(axis=0), axis=1))
-                    guess = x0.reshape(-1, 3).copy()
-                    guess[interior.index(initial_interior[0])] = (tri.mean(axis=0) + .4 * extent * normal - origin) / scale
-                    starts.append(guess.ravel())
-
-                def displacement_margin(z):
-                    return 1 - np.sum(z[:-1].reshape(-1, 3)[len(interior):]**2, axis=1)
-
-                best = None
-                for guess in starts:
-                    score0 = float(values(guess).min())
-                    result = minimize(lambda z: -z[-1], np.r_[guess, score0], method='SLSQP',
-                        bounds=[(-1.5, 1.5)] * (3 * len(interior)) + [(-1, 1)] * (3 * len(boundary)) + [(None, 1.03)],
-                        constraints=[{'type': 'ineq', 'fun': lambda z: (values(z[:-1]) - z[-1]).ravel()},
-                                     {'type': 'ineq', 'fun': displacement_margin}],
-                        options={'maxiter': 120, 'ftol': 1e-10})
-                    positions = unpack(result.x[:-1])
-                    positions[len(interior):] = _inside_reference_ball(
-                        positions[len(interior):], reference[boundary], maximum_displacement)
-                    trial = xyz[cells].copy()
-                    for mask, point in zip(masks, positions):
-                        trial[mask] = point
-                    quality = tet_quality(trial) / floors
-                    score = float(quality.min())
-                    shift = float(np.linalg.norm(positions[len(interior):] - reference[boundary], axis=1).max())
-                    stats['trials'].append(dict(round=round_index, seed=int(badrow), interior_nodes=interior.copy(),
-                        boundary_nodes=boundary.copy(), affected_tets=len(rows), minimum_ratio=score,
-                        boundary_shift=shift, iterations=int(result.nit), converged=bool(result.success)))
-                    publish('optimizing')
-                    if shift <= maximum_displacement and (best is None or score > best[0]):
-                        best = score, positions, quality
-                    if best is not None and best[0] >= 1:
-                        break
-                if best is None:
+                    mesh.apply_transaction(moved_nodes=dict(zip(selected, positions)), _chart_nodes=boundary)
+                    xyz = mesh.points
+                    stats["changes"].append(dict(round=round_index, nodes=selected, positions=positions.tolist()))
                     break
-                previous = dict(zip(selected, best[1]))
-                if best[0] >= 1:
-                    xyz[selected] = best[1]
-                    stats['changes'].append(dict(round=round_index, nodes=selected.copy(), positions=best[1].tolist()))
+                active = cells[quality.min(1) < score+.04]
+                available = {int(n) for n in active.ravel() if not fixed[n] and n not in interior}
+                if not available:
                     break
-                active = best[2].min(axis=1) < best[0] + .04
-                available = {int(n) for n in cells[active].ravel() if not fixed[n] and int(n) not in interior}
-                if not available or len(interior) >= max_interior_nodes:
-                    break
-                interior.append(min(available, key=lambda n: np.linalg.norm(xyz[n] - xyz[initial_interior[0]])))
+                interior.append(min(available))
 
         try:
             current_bad = bad
@@ -246,8 +174,7 @@ def repair_tet_boundary_tolerance(points, tetrahedra, triangles, *,
                 for badrow in selected:
                     repair_row(int(badrow))
                 round_quality, _ = _quality_and_volume(xyz, tets)
-                current_bad = np.flatnonzero(np.any(round_quality < floors, axis=1))
-                current_bad = current_bad[np.argsort((round_quality[current_bad] / floors).min(axis=1))]
+                current_bad = ranked_defects(tets, round_quality, floors)
                 stats['rounds'].append(dict(round=round_index, below_before=before_count,
                     below_after=len(current_bad), eligible_seeds=int(np.count_nonzero(eligible)),
                     inspected_seeds=len(selected), accepted_local_changes=len(stats['changes'])-changes_before))
@@ -267,6 +194,8 @@ def repair_tet_boundary_tolerance(points, tetrahedra, triangles, *,
     accepted = bool(not stats['budget_exhausted'] and np.all(quality >= floors)
                     and np.all(boundary_shift <= maximum_displacement)
                     and np.array_equal(xyz[unchanged], reference[unchanged]))
+    if accepted and len(changed_boundary):
+        accepted = bool(np.all((_cross(reference[skin]) * _cross(xyz[skin])).sum(1) > 0))
     if accepted and len(changed_boundary):
         from .linear_skin_guard import changed_skin_nonadjacent_clearance
         try:

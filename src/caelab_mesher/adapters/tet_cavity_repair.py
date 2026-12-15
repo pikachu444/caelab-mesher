@@ -1,7 +1,8 @@
 """Improve a fixed-boundary Tet4 fill by relocating interior vertex stars."""
 import numpy as np
 
-from ..reconstruction.tet_seed_smoothing import _star_position, tet_quality
+from ..reconstruction.mesh_complex import TetComplex
+from ..reconstruction.tet_optimizer import repair_interior_stars
 
 
 def repair_tet_stars(mesh, minimum_sj, minimum_sicn):
@@ -11,38 +12,19 @@ def repair_tet_stars(mesh, minimum_sj, minimum_sicn):
     ids = np.asarray(tags)[order]
     xyz = np.asarray(coords).reshape(-1, 3)[order]
     _, flat = mesh.getElementsByType(4)
+    if not len(flat):
+        return {"below_before": 0, "stars_tried": 0, "nodes_relocated": 0}
     cells = np.searchsorted(ids, flat).reshape(-1, 4)
-    floors = np.array((minimum_sj, minimum_sicn))
-    bad = []
-    severity = []
-    weights = np.where(floors > 0, floors, 1.)
-    for first in range(0, len(cells), 16384):
-        values = tet_quality(xyz[cells[first:first + 16384]])
-        deficient = np.flatnonzero(np.any((values < floors) | (values <= 0), axis=1))
-        bad.extend(first + deficient)
-        severity.extend((values[deficient] / weights).min(axis=1))
-    stats = {"below_before": len(bad), "stars_tried": 0, "nodes_relocated": 0}
-    if not bad:
-        return stats
+    if (len(np.unique(ids)) != len(ids) or np.any(cells >= len(ids))
+            or not np.array_equal(ids[cells].ravel(), flat)):
+        raise ValueError("Invalid Tet4 node tags")
     interior, _, _ = mesh.getNodes(3, -1)
-    free = np.intersect1d(np.unique(cells[bad]), np.searchsorted(ids, interior))
-    if len(free) > 32:
-        # Give the worst deficient stars priority independently of mesh numbering.
-        rank = np.full(len(ids), np.inf)
-        for corner in range(4):
-            np.minimum.at(rank, cells[bad, corner], severity)
-        x, y, z = xyz[free].T
-        free = free[np.lexsort((z, y, x, rank[free]))[:32]]
-    nearby = cells[np.isin(cells, free).any(axis=1)]
-    for node in free:
-        incident = nearby[np.any(nearby == node, axis=1)]
-        patch = xyz[incident]
-        if np.all(tet_quality(patch) > floors):
-            continue
-        stats["stars_tried"] += 1
-        position = _star_position(patch, incident == node, floors)
-        if position is not None:
-            mesh.setNode(int(ids[node]), position, [])
-            xyz[node] = position
-            stats["nodes_relocated"] += 1
-    return stats
+    locked = np.setdiff1d(np.unique(cells), np.flatnonzero(np.isin(ids, interior)))
+    complex_ = TetComplex(xyz, cells, locked_vertices=locked, allow_tangled=True)
+    report = {}
+    repair_interior_stars(complex_, np.array((minimum_sj, minimum_sicn)), report=report)
+    for change in report["changes"]:
+        node = change["node"]
+        mesh.setNode(int(ids[node]), complex_.points[node], [])
+    return dict(below_before=report["below_before"], stars_tried=report["single_trials"],
+                nodes_relocated=len(report["changes"]))

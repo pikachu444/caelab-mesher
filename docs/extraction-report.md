@@ -10,6 +10,14 @@ the signed linear evaluator and GEN-03 criteria. Gmsh translation stays in
 the existing isolated adapter. No reference implementation, SDK dependency
 in the numerical layer, new native library or persisted schema was introduced.
 
+PR-B2 completes Phase 2 by consolidating the remaining star, paired,
+tolerance and boundary-retry paths with the same three numerical modules.
+No new repair file, native dependency or reference implementation was added.
+The two-face and ruled workers require explicit replay flags. Revolved
+partitioning stays limited to validated advanced settings. Existing reports
+remain readable. The [nine-pass inventory and frozen comparison](general-mesher-architecture.md#phase-2-consolidation-of-the-nine-repair-passes)
+record changes in ordering, coordinates and refusal behavior.
+
 ## Post-extraction development · MESHER-GEN-02
 
 The Phase 1 linear profile adds a public Python and CLI entry point, an isolated
@@ -149,10 +157,21 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_reports.py` | Every seed label reopens, tampering is detected, tar streaming works, persisted identifiers are unchanged. |
 | `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, variable-curvature SDK sizing, automatic and fixed washer counts, measured annulus refinement and invalid constraints. |
 | `test_mesh_complex.py`, `test_tet_optimizer.py` | Labelled Tet4 incidence, atomic edits, legacy callers, analytic gradients, chart constraints, invariance and local optimization. |
+| `test_phase2_consolidation.py` | Nine legacy entry points, signed trials, stable IDs under rotation and scale, reference and CAD rejection, compatibility-only dispatch. |
 | `test_general_pipeline.py`, `test_invariance_laws.py` | API and CLI publication, optional strict screening, asset reopening, transport and independent transformed CAD regeneration, including controlled traces. |
 | `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
+
+**PR-B2 verification, 2026-12-15.** Both full `python -m pytest -q` runs
+collected 750 cases, including 60 new consolidation cases. Windows passed
+743 and skipped 7 in 307.25 seconds. WSL Ubuntu passed 739 and skipped 11
+in 325.32 seconds. Both runs had zero failures. Both skipped six Netgen
+cases and one recovery archive case. WSL also skipped four native kernel
+cases because the optional library was absent. Dependency boundaries,
+forbidden markers, Gmsh integration and transformed CAD regeneration passed.
+The template tests intercept dispatch at the worker boundary. They do not
+qualify the geometry of a production template replay.
 
 **PR-B1 verification, 2026-12-15.** Both full `python -m pytest -q` runs
 collected 690 cases, including 38 new kernel tests. Windows passed 683 and

@@ -96,10 +96,23 @@ def _tet(root, name, cad, generator, args, corrected):
     return seed, result["quality_deficits"]
 
 
-def _prepare(root, source, size, tolerance, bands, ruled):
+def require_ruled_opt_in(ruled, allow_ruled_template):
+    from ...errors import MesherError
+
+    if type(ruled) is not bool or type(allow_ruled_template) is not bool:
+        raise MesherError("invalid_request", "Expected boolean ruled compatibility settings")
+    if ruled and not allow_ruled_template:
+        raise MesherError("template_opt_in_required",
+                          "Ruled CAD replay requires --allow-ruled-template.",
+                          {"template": "industrial_ruled", "option": "allow_ruled_template"})
+
+
+def _prepare(root, source, size, tolerance, bands, ruled, *, allow_ruled_template=False):
+    require_ruled_opt_in(ruled, allow_ruled_template)
     cad = source
     if ruled:
-        folder = _stage(root, "geometry", "industrial_ruled", [source, root / "geometry", "--tolerance-mm", tolerance],
+        folder = _stage(root, "geometry", "industrial_ruled",
+                        [source, root / "geometry", "--tolerance-mm", tolerance, "--allow-ruled-template"],
                         ("candidate.json", "candidate.brep"))
         cad = folder / "candidate.brep"
         meta = load_json(folder / "candidate.json")
@@ -185,7 +198,9 @@ def _finish(root, output, cad, seed, preview_output):
     pending.rename(output)
 
 
-def build(source, output, *, size, tolerance=0., bands=(), ruled=False, preview_output=None):
+def build(source, output, *, size, tolerance=0., bands=(), ruled=False, preview_output=None,
+          allow_ruled_template=False):
+    require_ruled_opt_in(ruled, allow_ruled_template)
     source, output = Path(source).resolve(), Path(output).resolve()
     if (source.suffix.lower() not in (".step", ".stp", ".brep") or not source.is_file()
             or not math.isfinite(size) or size <= 0 or not 0 <= tolerance < size):
@@ -203,6 +218,10 @@ def build(source, output, *, size, tolerance=0., bands=(), ruled=False, preview_
         raise ValueError("A new mixed package requires a new output path")
     job = dict(recipe="thin-wall-v1", original=digest(source), suffix=source.suffix.lower(),
                size=size, tolerance=tolerance, bands=[list(b) for b in bands], ruled=ruled)
+    if ruled:
+        # The worker command now includes an explicit replay flag. Keep
+        # pre-opt-in receipts intact in their original job directory.
+        job["allow_ruled_template"] = True
     root = output.parent / ("grading-" + sha256(encoded(job)).hexdigest()[:20])
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / ".job.lock", timeout=0):
@@ -221,7 +240,8 @@ def build(source, output, *, size, tolerance=0., bands=(), ruled=False, preview_
             pending.replace(original)
         if digest(original) != job["original"]:
             raise ValueError("Archived CAD changed")
-        cad, seed = _prepare(root, original, size, tolerance, bands, ruled)
+        cad, seed = _prepare(root, original, size, tolerance, bands, ruled,
+                             allow_ruled_template=allow_ruled_template)
         from ..pyramid_free_provenance import read_seed_geometry_provenance, validate_seed_source
         validate_seed_source(seed, cad)
         geometry = read_seed_geometry_provenance(seed)
@@ -244,6 +264,7 @@ if __name__ == "__main__":
     parser.add_argument("--tolerance", type=float, default=0.)
     parser.add_argument("--band", dest="bands", action="append", nargs=2, type=float, default=[])
     parser.add_argument("--ruled", action="store_true")
+    parser.add_argument("--allow-ruled-template", action="store_true")
     parser.add_argument("--preview-output", type=Path)
     from ...reconstruction.worker_limits import arm_worker_limits
     args = parser.parse_args()

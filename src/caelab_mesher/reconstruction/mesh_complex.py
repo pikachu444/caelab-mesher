@@ -167,6 +167,18 @@ def _ring_cycle(cells, a, b):
     return tuple(path) if len(path) == len(graph) else None
 
 
+def bisect_rows(rows, edge, midpoint):
+    """Bisect all uses of one edge without changing simplex orientation."""
+    i, j = edge
+    hits = (rows == i).any(1) & (rows == j).any(1)
+    if not hits.any():
+        return rows
+    a, b = rows[hits].copy(), rows[hits].copy()
+    a[a == j] = midpoint
+    b[b == i] = midpoint
+    return np.vstack((rows[~hits], a, b))
+
+
 def _shell(cells):
     faces = cells[:, _FACES].reshape(-1, 3)
     _, first, counts = np.unique(np.sort(faces, axis=1), axis=0,
@@ -372,8 +384,10 @@ class TetComplex:
         self.region_ids = (np.ones(count, dtype=np.int64) if region_ids is None
                            else _regions(region_ids, count))
         self.reference_points = None if reference_points is None else _coordinates(reference_points)
-        if self.reference_points is not None and self.reference_points.shape != self.points.shape:
-            raise ValueError("Expected aligned reference points")
+        if self.reference_points is not None:
+            if self.reference_points.shape != self.points.shape:
+                raise ValueError("Expected aligned reference points")
+            _quality_and_volume(self.reference_points, self.tetrahedra)
         self.revision = 0
         if type(allow_tangled) is not bool:
             raise ValueError("Expected boolean allow_tangled")
@@ -416,14 +430,38 @@ class TetComplex:
             if array is not None:
                 array.flags.writeable = False
 
+    def star_rows(self, nodes):
+        """Union of complete incident stars, in compact row order."""
+        return np.asarray(sorted({i for v in nodes for i in self.vertex_stars[v]}), dtype=np.int64)
+
+    @staticmethod
+    def vertex_components(cells, rows):
+        """Vertex-connected row groups for detached audits and indexed trials.
+
+        Only selected rows enter the graph. Link each incidence to one owner
+        to avoid a quadratic clique at high-valence nodes.
+        """
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        if not len(rows):
+            return []
+        _, first, inverse = np.unique(cells[rows].ravel(), return_index=True, return_inverse=True)
+        graph = coo_matrix((np.ones(4*len(rows), bool),
+                            (np.repeat(np.arange(len(rows)), 4), first[inverse]//4)),
+                           shape=(len(rows), len(rows)))
+        _, labels = connected_components(graph, directed=False)
+        order = np.argsort(labels, kind="stable")
+        return np.split(rows[order], np.flatnonzero(np.diff(labels[order]))+1)
+
     def cavity(self, rows, priority=(), stable_key=None):
         """Expand the footprint through every incident star, including shell touches."""
         rows = _indices(rows, len(self.tetrahedra))
         nodes = tuple(np.unique(self.tetrahedra[rows]).tolist())
-        touched = {i for v in nodes for i in self.vertex_stars[v]}
+        touched = self.star_rows(nodes)
         if stable_key is None:
             stable_key = tuple(sorted(tuple(sorted(t)) for t in self.tetrahedra[rows].tolist()))
-        footprint = tuple(sorted(touched))
+        footprint = tuple(touched.tolist())
         neighbors = tuple(np.unique(self.tetrahedra[list(footprint)]).tolist())
         return Cavity(footprint, neighbors, priority, stable_key)
 
@@ -432,7 +470,7 @@ class TetComplex:
 
     def apply_transaction(self, remove_cells=(), add_cells=(), *, add_region_ids=None,
                           moved_nodes=None, new_points=None, cancel=None, allow_tangled=False,
-                          _chart_nodes=()):
+                          _chart_nodes=(), new_reference_points=None, moved_reference_nodes=None):
         """Prepare all arrays and incidence deltas before publishing a new revision.
 
         Removes and additions are simultaneous. Preserve the chain separately
@@ -449,6 +487,13 @@ class TetComplex:
         if any(n not in self.vertex_stars for n in nodes):
             raise ValueError("Cannot move an unused vertex")
         xyz, ref = self.points, self.reference_points
+        if moved_reference_nodes:
+            if ref is None or not set(moved_reference_nodes) <= set(nodes).intersection(_chart_nodes):
+                raise ValueError("Reference relocation requires a paired carrier move")
+            ref = ref.copy()
+            ref[list(moved_reference_nodes)] = _coordinates(list(moved_reference_nodes.values()))
+        if new_reference_points is not None and (new_points is None or ref is None):
+            raise ValueError("Expected aligned paired insertion")
         if nodes:
             xyz = xyz.copy()
             xyz[nodes] = _coordinates([moved[n] for n in nodes])
@@ -456,7 +501,10 @@ class TetComplex:
             extra = _coordinates(new_points)
             xyz = np.vstack((xyz, extra))
             if ref is not None:
-                ref = np.vstack((ref, extra))
+                extra_ref = extra if new_reference_points is None else _coordinates(new_reference_points)
+                if extra_ref.shape != extra.shape:
+                    raise ValueError("Expected aligned paired insertion")
+                ref = np.vstack((ref, extra_ref))
         if bool(remove) != bool(len(add_cells)) or (not remove and new_points is not None):
             raise ValueError("A replacement needs both old and new cells")
         cells, labels = self.tetrahedra, self.region_ids
@@ -515,6 +563,15 @@ class TetComplex:
         det = _determinants(xyz, cells[sorted(affected)])
         if not np.isfinite(det).all() or (not allow_tangled and np.any(det <= 0)):
             raise ValueError("Nonpositive or nonfinite affected determinant")
+        if ref is not None and (remove or moved_reference_nodes):
+            _, updated = _quality_and_volume(ref, cells[sorted(affected)])
+            if not moved_reference_nodes:
+                original = _determinants(self.reference_points, self.tetrahedra[old_affected])/6
+                for region in np.unique(self.region_ids[old_affected]):
+                    left = original[self.region_ids[old_affected] == region]
+                    right = updated[labels[sorted(affected)] == region]
+                    if not np.isclose(left.sum(), right.sum(), rtol=1e-10, atol=0):
+                        raise ValueError("Changed fixed reference volume")
         # The signed sums telescope on a fixed oriented shell. Check the
         # floating result independently for every incident material, including
         # the exterior stars of vertices moved in the same transaction.
@@ -539,6 +596,52 @@ class TetComplex:
         self._freeze()
         self.revision += 1
         return self.revision
+
+    def _bisected_patch(self, edge, ref_point, fraction, cad_faces):
+        """Stage a conforming split on a paired, single-region patch.
+
+        The only allowed change to the chain is the same subdivision of
+        every incident exterior triangle. Never split an artificial cut.
+        The initial trial point is on the old chord, preserving its volume.
+        """
+        if self.reference_points is None or len(self.region_skins) != 1 or edge not in self.edge_links:
+            raise ValueError("Expected an existing paired edge")
+        if not 0 < fraction < 1:
+            raise ValueError("Expected an interior edge fraction")
+        shell = _shell(self.tetrahedra)
+        active = (shell == edge[0]).any(1) & (shell == edge[1]).any(1)
+        carriers = {tuple(sorted(face)) for face in cad_faces}
+        if any(tuple(sorted(face)) not in carriers for face in shell[active]):
+            raise ValueError("Split touches the artificial patch boundary")
+        mid = len(self.points)
+        cells = bisect_rows(self.tetrahedra, edge, mid)
+        skin = bisect_rows(shell, edge, mid)
+        a, b = self.points[list(edge)]
+        point = a+fraction*(b-a)
+        ref = np.vstack((self.reference_points, ref_point))
+        staged = TetComplex(np.vstack((self.points, point)), cells,
+                            np.full(len(cells), self.region_ids[0]), boundary_faces=skin,
+                            reference_points=ref)
+        # Check each parent's chord subdivision before adding a world-space
+        # offset to the midpoint. A rounded temporary exterior point need
+        # not be exactly collinear. The staged complex above separately
+        # checks both sets of stored coordinates, including the CAD projection.
+        parents = self.tetrahedra[list(self.edge_links[edge])]
+        children = bisect_rows(parents, edge, mid)
+        local = np.vstack((self.points-a, fraction*(b-a)))
+        old = _determinants(local, parents)
+        new = _determinants(local, children).reshape(2, -1).sum(0)
+        if not np.allclose(old, new, rtol=1e-10, atol=0):
+            raise ValueError("Changed chord subdivision volume")
+        if not active.any():
+            # Interior insertions must also preserve the stored fixed shell.
+            for before, after in ((self.points, staged.points), (self.reference_points, ref)):
+                old = _determinants(before, parents).sum()
+                new = _determinants(after, children).sum()
+                if not np.isclose(old, new, rtol=1e-10, atol=0):
+                    raise ValueError("Changed fixed-skin split volume")
+        staged.revision = self.revision
+        return staged
 
     def _proposals(self, rows, candidates):
         """Test oriented templates in a batch. Only a *global* reversal is legal."""

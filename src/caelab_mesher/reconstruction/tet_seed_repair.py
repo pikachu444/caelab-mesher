@@ -13,44 +13,27 @@ import sys
 
 import numpy as np
 
+from .linear_quality import fixed_facet_sicn_bounds
 
-_TRIANGLE_REFERENCE_INVERSE = np.array(((1., -1. / math.sqrt(3)), (0., 2. / math.sqrt(3))))
+
+def _arc_length(edge):
+    length = float(edge.mass)
+    if not math.isfinite(length) or length <= 0:
+        raise ValueError("Expected a positive finite CAD curve length")
+    return length
 
 
-def fixed_facet_sicn_bounds(points, triangles):
-    """Maximum regular-reference Tet SICN over every possible fourth vertex.
-
-    If a,b are the singular values of the equilateral-reference triangle map,
-    the optimal fourth column is normal to the facet with height sqrt(a*b).
-    The sharp upper bound is 3*a*b/(a*a+b*b+a*b). Tangential shear can only
-    increase both Frobenius factors of the SICN denominator. This concerns
-    these particular flat facets, not the underlying CAD or another mesh.
-
-    SICN definition: Marot and Remacle (2020), Appendix A.4,
-    https://arxiv.org/abs/2008.08508. The fixed-facet maximization above is
-    derived here; it is not presented as an algorithm from that paper.
-    """
-    xyz = np.asarray(points, dtype=float)
-    tri = np.asarray(triangles)
-    if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(xyz).all():
-        raise ValueError("Expected finite 3D coordinates")
-    if tri.ndim != 2 or tri.shape[1] != 3 or tri.dtype.kind not in "iu":
-        raise ValueError("Expected integer triangular connectivity")
-    if len(tri) and (tri.min() < 0 or tri.max() >= len(xyz)):
-        raise ValueError("Boundary triangle references missing nodes")
-    output = np.empty(len(tri), dtype=float)
-    for first in range(0, len(tri), 16384):
-        p = xyz[tri[first:first + 16384]]
-        delta = p[:, 1:] - p[:, :1]
-        scale = np.max(np.abs(delta), axis=(1, 2))
-        local = delta / np.where(scale > 0, scale, 1.)[:, None, None]
-        singular = np.linalg.svd(local.transpose(0, 2, 1) @ _TRIANGLE_REFERENCE_INVERSE,
-                                 compute_uv=False)
-        a, b = singular.T
-        denominator = a*a + b*b + a*b
-        output[first:first + len(p)] = np.divide(3*a*b, denominator,
-                                               out=np.zeros(len(p)), where=denominator > 0)
-    return output
+def _junction_vertices(a, b):
+    # The first curve has the lower CAD ID. Its trim direction gives
+    # the two endpoint roles even when the SDK enumerates a set.
+    shared = set(b.vertices)
+    ends = []
+    for vertex in dict.fromkeys(a.vertices):
+        if vertex in shared:
+            endpoint = _endpoint(a, vertex)
+            if endpoint is not None:
+                ends.append((endpoint[1], vertex))
+    return [v for _, v in sorted(ends, key=lambda item: not item[0])]
 
 
 def diagnose_seed_boundary(arrays, minimum_sicn=.08):
@@ -101,7 +84,7 @@ def _endpoint(edge, vertex):
     point = np.asarray(tuple(vertex.p), dtype=float)
     start = np.asarray(tuple(edge.Value(first)), dtype=float)
     end = np.asarray(tuple(edge.Value(last)), dtype=float)
-    tolerance = max(1., float(edge.mass)) * 1e-10
+    tolerance = _arc_length(edge) * 1e-10
     at_start = np.linalg.norm(start - point) <= tolerance
     at_end = np.linalg.norm(end - point) <= tolerance
     if at_start == at_end:  # A periodic seam has two directions; do not guess.
@@ -124,8 +107,7 @@ def _tangent_junctions(topology, selected, face_ids):
     junctions = []
     for first, second in sorted(allowed):
         a, b = shapes[first], shapes[second]
-        shared = set(a.vertices).intersection(b.vertices)
-        for vertex in sorted(shared, key=lambda v: tuple(v.p)):
+        for vertex in _junction_vertices(a, b):
             left, right = _endpoint(a, vertex), _endpoint(b, vertex)
             if left is None or right is None:
                 continue
@@ -204,8 +186,8 @@ def plan_tangent_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked_
     lower = min(size, max(size/16, min(lengths[i]/counts[i] for i in affected)))
     best = None
     attempts = []
-    for spacing in np.unique(np.minimum(size, np.geomspace(lower, size, 13))):
-        intervals = {i: max(1, math.ceil(lengths[i]/spacing)) for i in affected}
+    for spacing in size*np.unique(np.geomspace(lower/size, 1., 13)):
+        intervals = {i: max(1, math.ceil(np.nextafter(lengths[i]/spacing, 0.))) for i in affected}
         if sum(intervals.values()) > 4096:
             attempts.append(dict(spacing=float(spacing), skipped="Local curve interval budget"))
             continue
@@ -224,7 +206,7 @@ def plan_tangent_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked_
                                           np.arange(3*len(facets)).reshape(-1, 3))
         minimum = float(bounds.min())
         attempts.append(dict(spacing=float(spacing), predicted_min_facet_sicn=minimum))
-        if best is None or minimum > best[0]:
+        if best is None or round(minimum, 10) > round(best[0], 10):
             best = minimum, float(spacing), partitions
         if minimum >= 2*minimum_sicn:
             break
@@ -261,7 +243,7 @@ def apply_edge_retry_plan(topology, plan):
             raise ValueError("A retry curve is outside the source CAD")
         edge = topology.complete.edges[edge_id]
         length = plan["original_edge_lengths"][key]
-        if not math.isclose(float(edge.mass), length, rel_tol=1e-12, abs_tol=1e-12):
+        if not math.isclose(_arc_length(edge), length, rel_tol=1e-12):
             raise ValueError("The retry plan does not match the source CAD curve")
         values = np.asarray(raw, dtype=float)
         if values.ndim != 1 or not np.isfinite(values).all() or np.any(np.diff(np.r_[0., values, 1.]) <= 0):
@@ -292,10 +274,14 @@ def _curve_parameter_table(edge, from_start):
         raise ValueError("Non-finite source CAD curve sample")
     if not from_start:
         points, parameters = points[::-1], parameters[::-1]
+    # Dense endpoint samples can coincide at the precision of stored XYZ.
+    # Collapse repeated distances but retain the exact two trim parameters.
     arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
-    if not arc[-1] > 0 or np.any(np.diff(arc) <= 0):
+    if not np.isfinite(arc[-1]) or arc[-1] <= 0:
         raise ValueError("A selected curve cannot be ordered by sampled arc length")
-    return arc, parameters, points
+    keep = np.flatnonzero(np.r_[True, np.diff(arc) > 0])
+    keep[-1] = len(arc)-1
+    return arc[keep], parameters[keep], points[keep]
 
 
 def _native_curve_chain(edge, curve_id, junction, from_start, arrays):
@@ -309,8 +295,8 @@ def _native_curve_chain(edge, curve_id, junction, from_start, arrays):
     if len(endpoints) != 2 or any(len(adjacent) not in (1, 2) for adjacent in graph.values()):
         raise ValueError("Expected one complete open CAD curve chain")
     xyz = np.asarray(arrays["points"])
-    start = min(endpoints, key=lambda n: np.linalg.norm(xyz[n]-junction))
-    tolerance = max(1., float(edge.mass))*1e-9
+    start = min(endpoints, key=lambda n: (np.linalg.norm(xyz[n]-junction), n))
+    tolerance = _arc_length(edge)*1e-9
     if np.linalg.norm(xyz[start]-junction) > tolerance:
         raise ValueError("The source CAD junction vertex is absent from the seed")
     chain, visited, previous, current = [start], {start}, None, start
@@ -343,7 +329,7 @@ def _native_curve_chain(edge, curve_id, junction, from_start, arrays):
                 raise ValueError("A selected curve has no finite positive tangent")
             step = float(delta@tangent)/norm2
             t = float(np.clip(t-step, lo, hi))
-            if abs(step) <= max(1., abs(t))*1e-15:
+            if abs(step) <= (hi-lo)*1e-15:
                 break
         residual = float(np.linalg.norm(np.asarray(tuple(edge.Value(t)))-point))
         if residual > tolerance:
@@ -406,7 +392,7 @@ def plan_boundary_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked
         if not any(a in face.edges and b in face.edges for face in
                    (topology.complete.faces[i] for i in diagnosis["face_ids"])):
             continue
-        for vertex in sorted(set(a.vertices).intersection(b.vertices), key=lambda v: tuple(v.p)):
+        for vertex in _junction_vertices(a, b):
             ends = [_endpoint(a, vertex), _endpoint(b, vertex)]
             if any(end is None for end in ends):
                 continue
@@ -429,7 +415,8 @@ def plan_boundary_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked
                 triangles = np.column_stack((np.full(candidate_count, curves[0][0][0]),
                                              curves[0][0][pairs[:, 0]], curves[1][0][pairs[:, 1]]))
                 bounds = fixed_facet_sicn_bounds(arrays["points"], triangles)
-                best, i, j = max((float(bound), int(i), int(j)) for bound, (i, j) in zip(bounds, pairs))
+                winner = max(range(len(bounds)), key=lambda k: (round(float(bounds[k]), 9), *pairs[k]))
+                best, (i, j) = float(bounds[winner]), map(int, pairs[winner])
                 if best <= max(minimum_sicn, diagnosis["minimum_fixed_facet_bound"]):
                     continue
                 partitions, samples, lengths, selection = {}, {}, {}, []
@@ -438,7 +425,7 @@ def plan_boundary_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked
                     nodes, parameters, arc, residual = data
                     lo, hi = map(float, edge.parameter_interval)
                     old = np.sort((parameters[1:-1]-lo)/(hi-lo))
-                    transition_index = max(chosen, int(np.argmin(np.abs(arc-transition))))
+                    transition_index = max(chosen, int(np.argmin(np.round(np.abs(arc-transition)/arc[-1], 10))))
                     retained = np.unique(np.r_[0, chosen, np.arange(transition_index, len(nodes))])
                     interior = np.sort((parameters[retained[1:-1]]-lo)/(hi-lo))
                     before, after = _curve_sample_error(edge, old), _curve_sample_error(edge, interior)
@@ -475,6 +462,6 @@ def plan_boundary_edge_retry(topology, arrays, size, *, minimum_sicn=.08, locked
         if errors:
             rejected["reason"] = "; ".join(sorted(set(errors)))
         return rejected
-    result = max(proposals, key=lambda proposal: proposal["predicted_min_facet_sicn"])
+    result = max(proposals, key=lambda proposal: round(proposal["predicted_min_facet_sicn"], 9))
     result["total_first_interval_pairs_evaluated"] = tested_total
     return result

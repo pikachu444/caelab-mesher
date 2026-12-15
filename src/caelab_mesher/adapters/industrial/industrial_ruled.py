@@ -126,7 +126,10 @@ def _volume(shape):
     return value
 
 
-def generate(source, output, limit=.025):
+def generate(source, output, limit=.025, *, allow_ruled_template=False):
+    """Replay only. The historical physical limit belongs to this compatibility route."""
+    from .pipeline import require_ruled_opt_in
+    require_ruled_opt_in(True, allow_ruled_template)
     if not 0 < limit <= .025:
         raise ValueError("Expected a positive ruling limit of at most 0.025 mm")
     from OCP.BRepCheck import BRepCheck_Analyzer
@@ -311,10 +314,13 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--seconds", type=float, default=120)
     parser.add_argument("--tolerance-mm", type=float, default=.025)
+    parser.add_argument("--allow-ruled-template", action="store_true", required=True)
     args = parser.parse_args()
     configure_limits(args.seconds)
     args.work.mkdir(parents=True)
-    atomic_json(args.work / "candidate.json", generate(args.step, args.work, args.tolerance_mm))
+    result = generate(args.step, args.work, args.tolerance_mm,
+                      allow_ruled_template=args.allow_ruled_template)
+    atomic_json(args.work / "candidate.json", result)
 
 
 if __name__ == "__main__":
