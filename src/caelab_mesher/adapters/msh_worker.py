@@ -102,10 +102,10 @@ def _sections(path):
 def _mesh_format(section):
     version, file_type, data_size = section.take(3)
     section.finish()
-    if version != "4.1":
-        raise MshFormatError(f"Only MSH 4.1 is supported, found {version}")
+    if version not in ("2.2", "4.1"):
+        raise MshFormatError(f"Only MSH 2.2 and 4.1 are supported, found {version}")
     if file_type != "0":
-        raise MshFormatError("Only ASCII MSH 4.1 is supported")
+        raise MshFormatError(f"Only ASCII MSH {version} is supported")
     if data_size != "8":
         raise MshFormatError("MSH data size must be 8")
     return version
@@ -197,8 +197,60 @@ def _elements(section, physical_by_entity):
     return result
 
 
+
+
+def _nodes_v2(section):
+    total = _int(section.take(), minimum=0)
+    ids, coordinates, owners = [], [], {}
+    for _ in range(total):
+        identifier = _int(section.take(), minimum=1)
+        coords = [_real(v) for v in section.take(3)]
+        if str(identifier) in owners:
+            raise MshFormatError(f"Repeated node ID {identifier}")
+        ids.append(identifier)
+        coordinates.append(coords)
+        owners[str(identifier)] = [0, 0]
+    section.finish()
+    return {"ids": ids, "coordinates": coordinates}, owners
+
+
+def _elements_v2(section):
+    total = _int(section.take(), minimum=0)
+    grouped, seen = {}, set()
+    for _ in range(total):
+        identifier = _int(section.take(), minimum=1)
+        if identifier in seen:
+            raise MshFormatError(f"Repeated element ID {identifier}")
+        seen.add(identifier)
+        element_type = _int(section.take(), minimum=1)
+        if element_type not in ELEMENT_TYPES:
+            raise MshFormatError(f"Unsupported element type {element_type}")
+        name, dimension, order, width = ELEMENT_TYPES[element_type]
+        num_tags = _int(section.take(), minimum=0)
+        tags = [_int(t) for t in section.take(num_tags)]
+        physical_tag = [tags[0]] if num_tags >= 1 and tags[0] > 0 else []
+        entity_tag = tags[1] if num_tags >= 2 else (tags[0] if num_tags == 1 else 0)
+        nodes = [_int(t, minimum=1) for t in section.take(width)]
+        key = (dimension, entity_tag, element_type, tuple(physical_tag))
+        if key not in grouped:
+            grouped[key] = {
+                "dimension": dimension,
+                "entity_tag": entity_tag,
+                "element_type": element_type,
+                "element_name": name,
+                "order": order,
+                "physical_tags": physical_tag,
+                "ids": [],
+                "connectivity": [],
+            }
+        grouped[key]["ids"].append(identifier)
+        grouped[key]["connectivity"].append(nodes)
+    section.finish()
+    return list(grouped.values())
+
+
 def read_msh(path):
-    """Return the complete ASCII MSH 4.1 content as plain Python values.
+    """Return the complete ASCII MSH 2.2/4.1 content as plain Python values.
 
     The result has ``format_version``, ``physical_groups``, ``entities``,
     ``nodes`` (``ids``/``coordinates``), ``node_entities`` (node ID string ->
@@ -216,11 +268,17 @@ def read_msh(path):
     data["format_version"] = _mesh_format(_Section("MeshFormat", by_name["MeshFormat"]))
     if "PhysicalNames" in by_name:
         data["physical_groups"] = _physical_names(by_name["PhysicalNames"])
-    if "Entities" in by_name:
-        data["entities"] = _entities(_Section("Entities", by_name["Entities"]))
-    physical = {(e["dimension"], e["tag"]): e["physical_tags"] for e in data["entities"]}
-    data["nodes"], data["node_entities"] = _nodes(_Section("Nodes", by_name["Nodes"]))
-    data["blocks"] = _elements(_Section("Elements", by_name["Elements"]), physical)
+    if data["format_version"] == "2.2":
+        if "Entities" in by_name:
+            raise MshFormatError("$Entities is only supported in MSH 4.1")
+        data["nodes"], data["node_entities"] = _nodes_v2(_Section("Nodes", by_name["Nodes"]))
+        data["blocks"] = _elements_v2(_Section("Elements", by_name["Elements"]))
+    else:
+        if "Entities" in by_name:
+            data["entities"] = _entities(_Section("Entities", by_name["Entities"]))
+        physical = {(e["dimension"], e["tag"]): e["physical_tags"] for e in data["entities"]}
+        data["nodes"], data["node_entities"] = _nodes(_Section("Nodes", by_name["Nodes"]))
+        data["blocks"] = _elements(_Section("Elements", by_name["Elements"]), physical)
     known = set(map(int, data["node_entities"]))
     for block in data["blocks"]:
         for row in block["connectivity"]:

@@ -110,3 +110,76 @@ def test_round_trip_with_gmsh(tmp_path, gmsh_sdk):
     assert sorted(data["nodes"]["ids"]) == sorted(map(int, tags))
     tets = [b for b in data["blocks"] if b["element_type"] == 4]
     assert sum(len(b["ids"]) for b in tets) == len(element_tags[0])
+
+
+TETRA_V2 = """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 1 "skin"
+3 2 "CAD solid"
+$EndPhysicalNames
+$Nodes
+4
+1 0 0 0
+2 1 0 0
+3 0 1 0
+4 0 0 1
+$EndNodes
+$Elements
+2
+1 2 2 1 10 1 3 2
+2 4 2 2 20 1 2 3 4
+$EndElements
+"""
+
+
+def test_read_msh_v22_ascii_with_physical_groups(tmp_path):
+    data = read_msh(write(tmp_path, TETRA_V2, "m22.msh"))
+    assert data["format_version"] == "2.2"
+    assert data["physical_groups"] == [
+        {"dimension": 2, "tag": 1, "name": "skin"},
+        {"dimension": 3, "tag": 2, "name": "CAD solid"},
+    ]
+    assert data["entities"] == []
+    assert data["nodes"]["ids"] == [1, 2, 3, 4]
+    assert data["nodes"]["coordinates"][3] == [0.0, 0.0, 1.0]
+    tri, tet = data["blocks"]
+    assert (tri["dimension"], tri["entity_tag"], tri["element_type"], tri["physical_tags"]) == (2, 10, 2, [1])
+    assert (tet["dimension"], tet["entity_tag"], tet["element_type"], tet["physical_tags"]) == (3, 20, 4, [2])
+    assert tet["connectivity"] == [[1, 2, 3, 4]]
+
+
+@pytest.mark.parametrize("mutation", [
+    ("2.2 0 8", "2.2 1 8"),
+    ("2 4 2 2 20 1 2 3 4\n", "2 4 2 2 20 1 2 3 9\n"),
+    ("4\n1 0 0 0", "5\n1 0 0 0"),
+])
+def test_rejects_invalid_msh_v22_files(tmp_path, mutation):
+    with pytest.raises(MshFormatError):
+        read_msh(write(tmp_path, TETRA_V2.replace(*mutation, 1), "bad22.msh"))
+
+
+def test_round_trip_msh_v22_with_gmsh(tmp_path, gmsh_sdk):
+    gmsh = gmsh_sdk
+    path = tmp_path / "box22.msh"
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
+        gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1)
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(3, [1], name="CAD solid")
+        gmsh.model.mesh.generate(3)
+        gmsh.write(str(path))
+        tags, _, _ = gmsh.model.mesh.getNodes()
+        types, element_tags, _ = gmsh.model.mesh.getElements(3)
+    finally:
+        gmsh.finalize()
+    data = read_msh(path)
+    assert data["format_version"] == "2.2"
+    assert sorted(data["nodes"]["ids"]) == sorted(map(int, tags))
+    tets = [b for b in data["blocks"] if b["element_type"] == 4]
+    assert sum(len(b["ids"]) for b in tets) == len(element_tags[0])
