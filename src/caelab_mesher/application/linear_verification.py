@@ -1,13 +1,16 @@
 """Neutral incidence, geometry and signed quality checks on serialized simplices."""
 from collections import Counter
 from itertools import combinations
-from math import asin, ceil, radians
+from math import asin, ceil, radians, tau
 
 import numpy as np
 
 from ..adapters.calculix_blocks import ccx_element_block, ccx_node_block
 from ..adapters.msh_worker import read_msh
+from ..errors import MesherError
 from ..reconstruction.linear_quality import CornerLimit, corner_attainment, element_quality
+from ..reconstruction.mesh_controls import MeshControls
+from ..reconstruction.quality_criteria import QualityCriteria, metrics_from_quality, summarize_criteria
 from ..reconstruction.tet_topology_repair import _FACES, _parity, _skin_incidence
 
 
@@ -163,6 +166,66 @@ def _admit(q, proofs, ids, family, tag, records):
                          f"SJ={q.sj[i]}, SICN={q.sicn[i]}, determinant={q.determinant_lower[i]}")
 
 
+def _verify_controls(support, lines, options):
+    if "controls" not in options:
+        return
+    controls = MeshControls.from_dict(options["controls"])
+    applied = support["applied_controls"]
+    seeds = applied["edge_divisions"]
+    expected = {}
+    for spec in controls.edge_divisions:
+        for tag in spec.edge_tags:
+            seed = seeds[str(tag)]
+            if (seed["distribution"], seed["bias"]) != (spec.distribution, spec.bias):
+                raise ValueError(f"Changed distribution on curve {tag}")
+            expected[tag] = spec.divisions or max(1, round(seed["arc_length_rel"]/spec.h_rel))
+    for loop in applied["washers"]:
+        spec = controls.washers[loop["control_index"]]
+        tag, radius = loop["edge_tag"], loop["radius_rel"]
+        if (tag in expected or not loop["incident_faces"] or radius <= 0
+                or (spec.edge_tags is not None and tag not in spec.edge_tags)
+                or (spec.min_radius_rel is not None and radius < spec.min_radius_rel)
+                or (spec.max_radius_rel is not None and radius > spec.max_radius_rel)):
+            raise ValueError(f"Inconsistent washer evidence on curve {tag}")
+        cap = support["entity_caps_rel"][f"1:{tag}"]
+        turn, chord, _ = controls.curvature_limits(options["sizing"]["deviation_over_h"], (1, tag))
+        count = spec.resolved_divisions(radius, cap, turn, chord)
+        if loop["circumferential_divisions"] != count:
+            raise ValueError(f"Inconsistent washer division count on curve {tag}")
+        if tau/count > turn:
+            raise ValueError(f"Washer divisions exceed turning budget on curve {tag}")
+        expected[tag] = count
+    if set(map(int, seeds)) != set(expected):
+        raise ValueError("Inconsistent controlled edge inventory")
+    for tag, count in expected.items():
+        if seeds[str(tag)]["divisions"] != count or len(lines.get(tag, ())) != count:
+            raise ValueError(f"Expected {count} segments on CAD curve {tag}")
+    for spec in controls.entity_sizing:
+        for tag in spec.entity_tags:
+            cap = support["entity_caps_rel"][f"{spec.dimension}:{tag}"]
+            if not (spec.h_min_rel or 0) <= cap <= spec.h_max_rel:
+                raise ValueError(f"Inconsistent size cap on entity {tag}")
+    if controls.protection:
+        protection = applied["protection"]
+        if (protection["locked_entities"] != controls.protection.to_dict()["locked_entities"]
+                or not set(protection["crease_edges"]).issubset(lines)):
+            raise ValueError("Missing protected CAD entities")
+
+
+def _criteria_summary(evaluations, criteria):
+    per_entity = {tag: summarize_criteria(values, ids, criteria)
+                  for tag, (values, ids) in evaluations.items()}
+    if len(per_entity) == 1:
+        total = next(iter(per_entity.values()))
+    else:
+        blocks, ids = zip(*evaluations.values())
+        combined = {key: np.concatenate([b[key] for b in blocks]) for key in blocks[0]}
+        total = summarize_criteria(combined, np.concatenate(ids), criteria)
+    if criteria.strict and total["off_count"]:
+        raise MesherError("verification_failed", "Strict quality criteria failed", total)
+    return {**total, "per_entity": per_entity}
+
+
 def verify(mesh, support, options):
     """Check every labelled patch and region, including restored CAD measures."""
     length = support["diameter"]
@@ -177,6 +240,16 @@ def verify(mesh, support, options):
     rows = {(d, t): np.array([[index[i] for i in row] for row in b["connectivity"]])
             for (d, t), b in blocks.items()}
     lines = {t: c for (d, t), c in rows.items() if d == 1}
+    _verify_controls(support, lines, options)
+    limits = support.get("applied_controls", {}).get("curvature", {})
+
+    def check_deviation(dim, tag, sag):
+        ratio = float(sag)/local_h(dim, tag)
+        limit = limits.get(f"{dim}:{tag}")
+        if limit and ratio > limit["chord_over_h"]:
+            raise ValueError(f"Chord budget exceeded on CAD entity {(dim, tag)}")
+        return ratio
+
     witnesses = mesh["witnesses"]
     max_residual = max_deviation = 0.
     for tag, ends in support["edges"].items():
@@ -200,7 +273,7 @@ def verify(mesh, support, options):
             residual = np.linalg.norm(chain-evidence["points"], axis=1)
             mid = (chain[1:]+chain[:-1])/2
             sag = np.linalg.norm(mid-evidence["midpoints"], axis=1)
-            max_deviation = max(max_deviation, float(sag.max())/local_h(1, tag))
+            max_deviation = max(max_deviation, check_deviation(1, tag, sag.max()))
             max_residual = max(max_residual, float(residual.max())/local_h(1, tag))
             continue
         delta = b-a
@@ -208,7 +281,7 @@ def verify(mesh, support, options):
         if not (np.all(np.diff(u) > 0) or np.all(np.diff(u) < 0)):
             raise ValueError(f"Nonmonotone trim {tag}")
         residual = np.linalg.norm(chain-a-np.clip(u, 0, 1)[:, None]*delta, axis=1)
-        max_residual = max(max_residual, float(residual.max())/h)
+        max_residual = max(max_residual, float(residual.max())/local_h(1, tag))
     for tag, point in support["vertices"].items():
         vertex = xyz[rows[0, int(tag)][0, 0]]
         max_residual = max(max_residual, float(np.linalg.norm(vertex-point))/local_h(0, tag))
@@ -217,6 +290,7 @@ def verify(mesh, support, options):
     euler = {"surfaces": {}, "regions": {}}
     missed_targets = []
     records = []
+    evaluations = {}
     for (dim, tag), block in blocks.items():
         if dim < 2:
             continue
@@ -235,7 +309,7 @@ def verify(mesh, support, options):
                 vertices = xyz[[index[i] for i in face["ids"]]]
                 residual = np.linalg.norm(vertices-face["points"], axis=1).max()
                 sag = np.linalg.norm(points.mean(axis=1)-face["centers"], axis=1).max()
-                max_deviation = max(max_deviation, float(sag)/local_h(2, tag))
+                max_deviation = max(max_deviation, check_deviation(2, tag, sag))
             else:
                 normal = support["normals"][key]
                 residual = np.abs((points-support["centers"][key]) @ normal).max()
@@ -263,8 +337,12 @@ def verify(mesh, support, options):
                 offset += n
             measure = support["volumes"][key]
         proofs = _limits(support, rows, dim, tag, cells, xyz, h, outward)
-        q = element_quality(family, (points-points[:, :1])/h, normal=normal)
+        normalized = (points-points[:, :1])/h
+        q = element_quality(family, normalized, normal=normal)
         _admit(q, proofs, block["ids"], family, tag, records)
+        if "criteria" in options and dim == options["dimension"]:
+            values = metrics_from_quality(family, normalized, q, h)
+            evaluations[key] = values, block["ids"]
         if dim == 2:
             a, b, c = points.transpose(1, 0, 2)
             ratio = np.linalg.norm(np.cross(b-a, c-a), axis=1).sum() / (2*measure)
@@ -290,7 +368,10 @@ def verify(mesh, support, options):
     topology = {"surfaces": len(support["areas"]), "regions": len(support["regions"]), "euler": euler,
                 "interfaces": sum(len(uses) == 2 for uses in interface_signs.values()),
                 "region_faces": {k: sorted(map(abs, v)) for k, v in support["regions"].items()}}
-    return {"nodes": len(ids), "counts": counts, "topology": topology, "quality": quality,
+    extra = {}
+    if evaluations:
+        extra["criteria_evaluation"] = _criteria_summary(evaluations, QualityCriteria.from_dict(options["criteria"]))
+    return {**extra, "nodes": len(ids), "counts": counts, "topology": topology, "quality": quality,
             "missed_benchmark_targets": missed_targets,
             "cad_angle_limits": records,
             "max_sampled_deviation_over_h": max_deviation,

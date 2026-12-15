@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+from pathlib import Path
 import sys
 
 from . import __version__
@@ -66,6 +67,18 @@ class _Parser(argparse.ArgumentParser):
         raise MesherError("invalid_request", message)
 
 
+def _json_object(path):
+    if path is None:
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        return data
+    except (ValueError, OSError, RecursionError) as exc:
+        raise MesherError("invalid_request", str(exc), {"path": path}) from exc
+
+
 def _mesh(args):
     from .pipeline import MeshRequest, Sizing, mesh
 
@@ -76,7 +89,10 @@ def _mesh(args):
     request = MeshRequest(args.source, args.output, dimension=args.dimension, strategy=args.strategy,
                           interfaces=args.interfaces, sizing=sizing, order=args.order,
                           msh_version=args.msh_version, calculix=args.calculix, seed=args.seed,
-                          declared_unit=args.unit, budget=args.budget)
+                          declared_unit=args.unit, budget=args.budget,
+                          controls=_json_object(args.controls_file),
+                          criteria=args.criteria_profile if args.criteria_file is None
+                          else _json_object(args.criteria_file))
     result = mesh(request, progress=progress)
     print(json.dumps({"ok": True, **result.to_dict()}, sort_keys=True, allow_nan=False))
     return 0
@@ -111,7 +127,7 @@ def _main(argv, parser_type):
     parser.add_argument("--version", action="store_true", help="print versions and exit")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("native", help="locate the native kernel library").set_defaults(run=_native)
-    generate = sub.add_parser("mesh", help="mesh planar CAD in a fresh directory")
+    generate = sub.add_parser("mesh", help="mesh CAD in a fresh directory")
     generate.add_argument("source")
     generate.add_argument("-o", "--output", required=True)
     generate.add_argument("--dimension", type=int, default=3)
@@ -126,6 +142,11 @@ def _main(argv, parser_type):
     generate.add_argument("--calculix", action="store_true")
     generate.add_argument("--seed", type=int, default=0)
     generate.add_argument("--unit")
+    generate.add_argument("--controls-file", metavar="PATH", help="JSON CAD mesh controls")
+    profiles = generate.add_mutually_exclusive_group()
+    profiles.add_argument("--criteria-profile", metavar="NAME",
+                          help="general_linear, radioss_explicit or calculix_structural")
+    profiles.add_argument("--criteria-file", metavar="PATH", help="custom JSON quality criteria")
     generate.add_argument("--budget", type=int, help="maximum published top-dimensional element count")
     generate.set_defaults(run=_mesh)
     reopen = sub.add_parser("reopen", help="reopen saved report JSON files or package folders")

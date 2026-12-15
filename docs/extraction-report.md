@@ -137,11 +137,18 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_base_modules.py`, `test_geometry_helpers.py`, `test_msh_worker.py`, `test_cli_and_cad_helpers.py` | Unit tests for rewritten helpers. |
 | `test_native_kernels.py` | Native results agree with NumPy (finite-difference gradient for `tet_penalty`). |
 | `test_reports.py` | Every seed label reopens, tampering is detected, tar streaming works, persisted identifiers are unchanged. |
+| `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, variable-curvature SDK sizing, automatic and fixed washer counts, measured annulus refinement and invalid constraints. |
+| `test_general_pipeline.py`, `test_invariance_laws.py` | API and CLI publication, optional strict screening, asset reopening, transport and independent transformed CAD regeneration, including controlled traces. |
 | `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
 
 ## 7. Known limitations
+
+GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent
+implementations based on public documentation and papers. The older advanced
+CAD adapter and saved-package identifiers are unchanged. Quality presets are
+project screening policies. Solver behavior and interactive adoption remain downstream.
 
 - Mapped/transfinite structured faces are not available. Quad-Dom/Quad-Only use triangle pairing plus the planar strip completion in `quad_strips`. Quad-Only can still leave triangles on faces that cannot be completed; the per-face diagnostics report them.
 - Sampled (non-constant) CAD thickness fields are reported as unmapped and are not interpolated.

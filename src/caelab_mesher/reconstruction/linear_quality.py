@@ -100,11 +100,13 @@ def _whole_lower(family, p, corner_det):
     return coeff.reshape(len(p), -1).min(axis=1)
 
 
-def element_quality(family, points, *, normal=None):
+def element_quality(family, points, *, normal=None, report_singular=False):
     """Evaluate one cell or a batch (n, vertices, 3). Surfaces need an oriented normal.
 
     Return per-cell minima, individual samples and a whole-cell determinant
     bound in the supplied coordinates. Negative scores retain their sign.
+    For diagnostics only, report_singular maps undefined ratios to zero
+    so a collapsed cell can be reported alongside its valid neighbours.
     """
     family = family.lower()
     if family not in _IDEAL:
@@ -126,7 +128,11 @@ def element_quality(family, points, *, normal=None):
         d = np.concatenate((d, [_derivatives(family, *q) for q in probes]))
     j = d @ p[:, None]
     a = np.linalg.inv(d @ ideal) @ j
-    unit = _unit(j)
+    if report_singular:
+        lengths = np.linalg.norm(j, axis=-1, keepdims=True)
+        unit = np.divide(j, lengths, out=np.zeros_like(j), where=lengths > 0)
+    else:
+        unit = _unit(j)
     if ideal.shape[1] == 2:
         if normal is None:
             raise ValueError("Signed surface scores require a reference normal")
@@ -141,9 +147,10 @@ def element_quality(family, points, *, normal=None):
         cof = np.cross(np.roll(a, -1, axis=2), np.roll(a, -2, axis=2))
         numerator = 3*_det(a)
         denominator = np.linalg.norm(a, axis=(-2, -1))*np.linalg.norm(cof, axis=(-2, -1))
-    if np.any(denominator <= 0) or not all(np.isfinite(x).all() for x in (denominator, numerator, sj, det)):
+    if ((not report_singular and np.any(denominator <= 0))
+            or not all(np.isfinite(x).all() for x in (denominator, numerator, sj, det))):
         raise ValueError("Singular or nonfinite quality denominator")
-    sicn = numerator / denominator
+    sicn = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0)
     lower = _whole_lower(family, p, det[:, :count])
     return Quality(sj[:, :count], sicn, sj.min(axis=1), sicn.min(axis=1), lower)
 

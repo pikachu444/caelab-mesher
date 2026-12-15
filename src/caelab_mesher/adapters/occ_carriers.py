@@ -3,7 +3,9 @@ import math
 
 import numpy as np
 
+from ..errors import MesherError
 from ..reconstruction.dimensionless_core import sizing_envelope
+from ..reconstruction.mesh_controls import MeshControls
 
 
 def acute_sectors(model, support):
@@ -34,7 +36,7 @@ def acute_sectors(model, support):
     return result
 
 
-def grade_acute_traces(model, sectors):
+def grade_acute_traces(model, sectors, fixed=()):
     """Balance the first two straight intervals before triangulating a thin fan.
 
     With equal first radii r and next radius R, the sine rule gives
@@ -53,6 +55,8 @@ def grade_acute_traces(model, sectors):
         vertex = sector["vertex"]
         origin = model.mesh.getNodes(0, vertex)[0][0]
         for edge in sector["edges"]:
+            if edge in fixed:
+                continue
             rows = model.mesh.getElementsByType(1, edge)[1].reshape(-1, 2)
             if len(rows) < 2:
                 continue
@@ -89,42 +93,103 @@ def samples(model, dim, tag):
     return points, float(np.median(np.abs(curvature))) if len(curvature) else 0.
 
 
-def configure_sizing(gmsh, support, sizing, curvature):
-    """Apply intrinsic chord and turning caps to the native OCC mesh field."""
+def _size_constraints(support, sizing, curvature, controls):
     h = sizing["h_max_rel"]
-    # A chord of turning angle theta has sag/h ~ theta/8. Reserve
-    # margin for off-edge samples inside the triangles as well.
-    turn = min(.10, 5*sizing["deviation_over_h"])
-    caps = {}
-    for entity, k in curvature.items():
-        caps[entity] = sizing_envelope(
-            h, curvature=float(f"{k*support['diameter']:.10g}"), epsilon=h*sizing["deviation_over_h"],
-            theta_max=turn, h_min=sizing["h_min_rel"])
-    # Each threshold is a truncated distance cone. Equal caps share one
-    # distance query, including along the boundary of an otherwise flat patch.
+    caps, floors, slopes, sources = {}, {}, {}, {}
+
+    def cone(dim, tag, cap, slope, width=0.):
+        if cap < h:
+            sources.setdefault((cap, slope, width), set()).add((dim, tag))
+
+    def constrain(dim, tag, cap, floor, slope):
+        key = dim, tag
+        caps[key] = min(cap, caps.get(key, h))
+        floors[key] = max(floor, floors.get(key, sizing["h_min_rel"] or 0.))
+        slopes[key] = min(slope, slopes.get(key, slope))
+        if caps[key] < floors[key]:
+            raise MesherError("invalid_request", "Infeasible CAD sizing bounds",
+                              {"dimension": dim, "tag": tag, "minimum": floors[key], "cap": caps[key]})
+        if dim:
+            for child in support[("vertices", "edges", "trims", "regions")[dim]][tag]:
+                constrain(dim-1, abs(child), cap, floor, slope)
+
+    for spec in controls.entity_sizing:
+        slope = spec.gradation or sizing["gradation"]
+        for tag in spec.entity_tags:
+            constrain(spec.dimension, tag, spec.h_max_rel, spec.h_min_rel or 0., slope)
+            # The field inside a volume uses the callback. Continue its cap
+            # across each boundary patch into the neighbouring regions.
+            faces = support["regions"][tag] if spec.dimension == 3 else [tag]
+            for face in faces:
+                cone(2, abs(face), spec.h_max_rel, slope)
+
+    applied = support.get("applied_controls")
+    limits = {}
+    for (dim, tag), k in curvature.items():
+        key = dim, tag
+        local_turn, chord, requested = controls.curvature_limits(sizing["deviation_over_h"], key)
+        limits[f"{dim}:{tag}"] = {"turn_rad": local_turn, "chord_over_h": chord,
+                                  "requested_turn_rad": requested}
+        cap = sizing_envelope(h, curvature=float(f"{k*support['diameter']:.10g}"),
+                              epsilon=h*chord, theta_max=local_turn,
+                              h_min=None if applied is not None else sizing["h_min_rel"])
+        slope = slopes.get(key, sizing["gradation"])
+        constrain(dim, tag, cap, 0., slope)
+        cone(dim, tag, cap, slope)
+
+    if applied is not None:
+        applied["curvature"] = limits
+        applied["entity_sizing"] = [s.to_dict() for s in controls.entity_sizing]
+        applied["entity_min_rel"] = {f"{d}:{t}": v for (d, t), v in floors.items() if v}
+        applied["entity_gradation"] = {f"{d}:{t}": v for (d, t), v in slopes.items()}
+        for washer in applied["washers"]:
+            edge = washer["edge_tag"]
+            cap = caps[1, edge]
+            limit = limits[f"1:{edge}"]
+            spec = controls.washers[washer["control_index"]]
+            try:
+                count = spec.resolved_divisions(washer["radius_rel"], cap, limit["turn_rad"],
+                                                limit["chord_over_h"])
+            except ValueError as exc:
+                raise MesherError("invalid_request", str(exc), {"edge": edge}) from exc
+            washer["circumferential_divisions"] = count
+            applied["edge_divisions"][edge]["divisions"] = count
+            width = washer["width_rel"]
+            floor = floors.get((1, edge), sizing["h_min_rel"] or 0.)
+            target = max(floor, min(cap, width/washer["layers"]))
+            slope = slopes.get((1, edge), sizing["gradation"])
+            washer["target_rel"] = target
+            cone(1, edge, target, slope, width)
+    return caps, floors, sources
+
+
+def configure_sizing(gmsh, support, sizing, curvature, controls=None):
+    """Apply the same normalized constraints to polygonal and OCC charts."""
+    h = sizing["h_max_rel"]
+    controls = controls or MeshControls()
+    global_turn, _, _ = controls.curvature_limits(sizing["deviation_over_h"])
+    caps, floors, sources = _size_constraints(support, sizing, curvature, controls)
     fields = gmsh.model.mesh.field
     cones = []
-    for cap in sorted(set(caps.values())):
-        if cap >= h:
-            continue
+    for (cap, slope, width), entities in sorted(sources.items()):
         distance = fields.add("Distance")
         for d, name in ((1, "CurvesList"), (2, "SurfacesList")):
-            tags = [t for (dim, t), value in caps.items() if d == dim and value == cap]
+            tags = sorted(t for dim, t in entities if d == dim)
             if tags:
                 fields.setNumbers(distance, name, tags)
+        if width:
+            # Resolve the constant-size annulus with at least one distance
+            # sample per radial step along each circumference.
+            loops = support["applied_controls"]["washers"]
+            radius = max(w["radius_rel"] for w in loops if (1, w["edge_tag"]) in entities)
+            fields.setNumber(distance, "Sampling", max(100, math.ceil(2*math.pi*radius/cap)))
         cone = fields.add("Threshold")
         for option, value in (("InField", distance), ("SizeMin", cap),
-                              ("SizeMax", h), ("DistMin", 0.),
-                              ("DistMax", (h-cap)/sizing["gradation"])):
+                              ("SizeMax", h), ("DistMin", width),
+                              ("DistMax", width+(h-cap)/slope)):
             fields.setNumber(cone, option, value)
         cones.append(cone)
-    # Enforce the same cap on every lower-dimensional shared trace.
-    for dim in (2, 1):
-        for (d, tag), cap in list(caps.items()):
-            if d == dim:
-                for child in gmsh.model.getBoundary([(d, tag)], combined=False, oriented=False):
-                    caps[child] = min(caps.get(child, h), cap)
-    support["min_cap_rel"] = min(caps.values(), default=h)
+    support["min_cap_rel"] = min([h, *caps.values(), *(key[0] for key in sources)])
     support["entity_caps_rel"] = {f"{d}:{t}": value for (d, t), value in caps.items()}
     # Two dyadic levels below a regular cap. At rank loss terminate the
     # smooth curvature estimate at the local floor, without a point sink.
@@ -143,7 +208,7 @@ def configure_sizing(gmsh, support, sizing, curvature):
         fields.setNumbers(field, "FieldsList", cones)
         fields.setAsBackgroundMesh(field)
     gmsh.option.setNumber("Mesh.MeshSizeMin", lower)
-    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", math.ceil(2*math.pi/turn))
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", math.ceil(math.tau/global_turn) if curvature else 0)
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeMax", h)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
@@ -151,12 +216,13 @@ def configure_sizing(gmsh, support, sizing, curvature):
     def local_size(dim, tag, x, y, z, lc):
         key = dim, tag
         cap = caps.get(key, h)
+        floor = floors.get(key, 0.)
         if key not in singular:
-            return min(cap, lc)
+            return max(floor, min(cap, lc))
         # Reserve one dyadic level for the smooth lift and its paired
         # seam. Physical rims keep their independent chord sizing.
         target = cap/2 if dim == 2 or (dim == 1 and tag in seams) else cap
-        return min(target, max(lc, cap/4))
+        return max(floor, min(target, max(lc, cap/4)))
 
     gmsh.model.mesh.setSizeCallback(local_size)
     return lower
@@ -220,6 +286,18 @@ def projection_witnesses(model, nodes, support):
         values = model.getValue(1, tag, t).reshape(-1, 3)
         midpoint = model.getValue(1, tag, mid).reshape(-1, 3)
         tangents = model.getDerivative(1, tag, mid).reshape(-1, 3)
+        # Transfinite traces override the size field. Reject a prescribed
+        # spacing that contradicts an explicit turning constraint.
+        applied = support.get("applied_controls", {})
+        limit = applied.get("curvature", {}).get(f"1:{tag}", {}).get("requested_turn_rad")
+        if limit is not None and tag in applied["edge_divisions"]:
+            derivatives = model.getDerivative(1, tag, t).reshape(-1, 3)
+            a, b = derivatives[:-1], derivatives[1:]
+            angles = np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), (a*b).sum(axis=1))
+            # Account for the angular resolution of projected endpoints.
+            if not np.isfinite(angles).all() or angles.max() > limit + 1e-7:
+                raise MesherError("invalid_request", "Fixed divisions exceed requested turning angle",
+                                  {"edge": tag, "turn_rad": limit})
         edges[tag] = {"chain": chain.tolist(), "points": values.tolist(),
                       "tangents": tangents.tolist(), "midpoints": midpoint.tolist()}
     for tag in support["areas"]:

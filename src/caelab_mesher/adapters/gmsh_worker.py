@@ -966,6 +966,7 @@ def _inspect_geometry(request):
 
 def generate(request):
     if request.get("source_kind") == "linear_cad":
+        from ..errors import MesherError
         from .gmsh_linear import generate_linear
         try:
             import gmsh
@@ -986,6 +987,8 @@ def generate(request):
             return result
         except WorkerFailure:
             raise
+        except MesherError as exc:
+            raise WorkerFailure(exc.code, str(exc), **exc.details) from exc
         except MemoryError as exc:
             raise WorkerFailure("resource_error", "Worker memory exhausted") from exc
         except Exception as exc:

@@ -261,6 +261,25 @@ def _linear_assets(source, folder, name, data, verify):
             or data.get("length_unit") not in ("mm", "cm", "m")
             or not isinstance(data.get("summary"), dict) or not isinstance(data.get("options"), dict)):
         _fail("Invalid linear mesh report.", path)
+    options = data["options"]
+    if options.get("controls") is not None:
+        from .reconstruction.mesh_controls import MeshControls
+        try:
+            MeshControls.from_dict(options["controls"])
+        except ValueError as exc:
+            _fail(str(exc), path)
+        if not isinstance(data.get("support", {}).get("applied_controls"), dict):
+            _fail("Missing applied CAD controls.", path)
+    if options.get("criteria") is not None:
+        from .reconstruction.quality_criteria import QualityCriteria
+        try:
+            profile = QualityCriteria.from_dict(options["criteria"])
+        except ValueError as exc:
+            _fail(str(exc), path)
+        evaluation = data["summary"].get("criteria_evaluation")
+        if (not isinstance(evaluation, dict) or evaluation.get("criteria_name") != profile.name
+                or (profile.strict and evaluation.get("off_count") != 0)):
+            _fail("Inconsistent quality criteria evaluation.", path)
     table = data.get("assets")
     cad = _basename(data.get("source_cad"), "source CAD", path)
     required = {cad, "mesh.msh"}

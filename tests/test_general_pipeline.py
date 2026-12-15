@@ -444,3 +444,86 @@ def test_orientation_checks_nonfirst_triangle_against_its_own_normal():
     rows[1] = [3, 4, 5]
     with pytest.raises(ValueError, match="orientation"):
         oriented_triangles(OppositeCharts(), 1, rows, nodes)
+
+
+@pytest.mark.parametrize("changes", [
+    {"controls": False}, {"controls": {"edge_divisions": [{"edge_tags": [1], "divisions": True}]}},
+    {"criteria": "missing"}, {"criteria": {"name": "empty", "thresholds": []}},
+    {"criteria": {"name": "bad", "strict": 1, "thresholds": [{}]}},
+])
+def test_invalid_controls_and_criteria_before_worker(monkeypatch, request_data, changes):
+    monkeypatch.setattr(GmshBackend, "generate_linear", lambda *a, **kw: pytest.fail("Worker started"))
+    with pytest.raises(MesherError) as exc:
+        mesh(replace(request_data, **changes))
+    assert exc.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("flag,content", [
+    ("--controls-file", "{"), ("--criteria-file", "null"), ("--criteria-file", '"general_linear"'),
+    ("--controls-file", '{"curvature":[{"chord_over_h":NaN}]}'),
+    ("--criteria-file", '{"name":"bad","thresholds":[]}'), ("--controls-file", None),
+])
+def test_bad_cli_file(request_data, capsys, flag, content):
+    path = request_data.source.with_suffix(".json")
+    if content is not None:
+        path.write_text(content, encoding="utf8")
+    args = ["mesh", str(request_data.source), "-o", str(request_data.output)]
+    for extra in ([flag, str(path)], ["--criteria-profile", "general_linear", "--criteria-file", str(path)]):
+        assert cli.main(args+extra) == 2
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_request"
+    assert not request_data.output.exists()
+
+
+@pytest.mark.gmsh
+@pytest.mark.parametrize("name", ["general_linear", "radioss_explicit", "calculix_structural"])
+def test_criteria_preset_cli_api_parity(gmsh_sdk, tmp_path, name):
+    from caelab_mesher.reconstruction.quality_criteria import criteria_preset
+
+    source = write_box_step(gmsh_sdk, tmp_path/"source.brep")
+    controls = {"edge_divisions": [{"edge_tags": [1], "divisions": 4}]}
+    path = tmp_path/"controls.json"
+    path.write_text(json.dumps(controls))
+    request = MeshRequest(source, tmp_path/"api", sizing=Sizing(.15), declared_unit="mm",
+                          controls=controls, criteria=name, calculix=True)
+    result = mesh(request)
+    code, data, _ = _cli("mesh", source, "-o", tmp_path/"cli", "--unit", "mm", "--h-max-rel", ".15",
+                         "--controls-file", path, "--criteria-profile", name, "--calculix")
+    assert code == 0, data
+    assert result.manifest_sha256 == data["manifest_sha256"]
+    report = json.loads(result.report_path.read_text())
+    assert report["options"]["criteria"] == criteria_preset(name).to_dict()
+    assert reports.reopen_report(result.report_path, verify_assets=True).accepted
+    for summary in (result.summary, result.summary["calculix"]):
+        evaluation = summary["criteria_evaluation"]
+        assert evaluation["criteria_name"] == name
+        assert evaluation["element_count"] == summary["counts"]["tet4"]
+        assert evaluation["off_count"] == len(evaluation["failing_element_ids"])
+
+
+@pytest.mark.gmsh
+def test_custom_criteria_strict_and_warning(gmsh_sdk, tmp_path):
+    from caelab_mesher.reconstruction.quality_criteria import CriterionThreshold, QualityCriteria
+
+    source = write_box_step(gmsh_sdk, tmp_path/"source.brep")
+    rule = CriterionThreshold("sj", "min", 1., .99, .9, .8)
+    profile = QualityCriteria("screen", (rule,))
+    request = MeshRequest(source, tmp_path/"advisory", sizing=Sizing(.15), declared_unit="mm", criteria=profile)
+    result = mesh(request)
+    summary = result.summary["criteria_evaluation"]
+    assert summary["off_count"] == result.summary["counts"]["tet4"]
+    assert any(d["code"] == "criteria_off" and d["severity"] == "warning" for d in result.diagnostics)
+    path = tmp_path/"criteria.json"
+    args = ("--unit", "mm", "--h-max-rel", ".15", "--criteria-file", path)
+    path.write_text(json.dumps(profile.to_dict()))
+    code, data, _ = _cli("mesh", source, "-o", tmp_path/"advisory-cli", *args)
+    assert code == 0 and data["manifest_sha256"] == result.manifest_sha256
+    strict = replace(profile, strict=True).to_dict()
+    path.write_text(json.dumps(strict))
+    with pytest.raises(MesherError) as exc:
+        mesh(replace(request, output=tmp_path/"strict", criteria=strict))
+    assert exc.value.code == "verification_failed"
+    assert exc.value.details["metrics"]["sj"]["fail_count"] == summary["off_count"]
+    code, data, _ = _cli("mesh", source, "-o", tmp_path/"strict-cli", *args)
+    assert code == 3 and data["error"]["code"] == "verification_failed"
+    assert data["error"]["details"]["failing_element_ids"] == list(summary["failing_element_ids"])
+    assert not (tmp_path/"strict").exists() and not (tmp_path/"strict-cli").exists()

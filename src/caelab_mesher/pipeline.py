@@ -12,6 +12,8 @@ from .adapters.gmsh_backend import (
 )
 from .application.linear_pipeline import generate
 from .errors import MesherError
+from .reconstruction.mesh_controls import MeshControls
+from .reconstruction.quality_criteria import QualityCriteria, criteria_preset
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,8 @@ class MeshRequest:
     seed: int = 0
     declared_unit: str | None = None
     budget: int | None = None
+    controls: MeshControls | Mapping | None = None
+    criteria: QualityCriteria | str | Mapping | None = None
 
 
 def _convert(value, mapping, sequence):
@@ -115,7 +119,18 @@ def _validate(r):
     if r.declared_unit is not None and type(r.declared_unit) is not str:
         raise MesherError("cad_coordinate_unit", "Expected a length unit string")
     unit = cad_coordinate_length_unit(source, r.declared_unit)
-    options = {k: v for k, v in vars(r).items() if k not in ("source", "output")}
+    options = {k: v for k, v in vars(r).items() if k not in ("source", "output", "controls", "criteria")}
+    try:
+        if r.controls is not None:
+            controls = r.controls if isinstance(r.controls, MeshControls) else MeshControls.from_dict(r.controls)
+            options["controls"] = controls.to_dict()
+        if r.criteria is not None:
+            profile = criteria_preset(r.criteria) if isinstance(r.criteria, str) else r.criteria
+            if not isinstance(profile, QualityCriteria):
+                profile = QualityCriteria.from_dict(profile)
+            options["criteria"] = profile.to_dict()
+    except (MesherError, TypeError, ValueError, OverflowError) as exc:
+        raise MesherError("invalid_request", str(exc)) from exc
     options["sizing"] = sizing
     return source, output, options, unit
 

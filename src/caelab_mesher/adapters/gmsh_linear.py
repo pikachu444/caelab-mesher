@@ -5,9 +5,12 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..errors import MesherError
 from ..reconstruction.dimensionless_core import normalization, sizing_envelope
+from ..reconstruction.mesh_controls import MeshControls
 from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
+from .linear_controls import apply_seeds, resolve_controls
 from .occ_fans import mesh_fans
 from .occ_carriers import (
     acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
@@ -30,7 +33,7 @@ def _basis(p):
     return np.stack((first, np.cross(third, first), third))
 
 
-def _chart(model, dimension, sizing):
+def _chart(model, dimension, sizing, controls=None):
     tags = [[int(t) for _, t in model.getEntities(d)] for d in range(4)]
     vertices, edges, faces, solids = tags
     if not faces or (dimension == 3 and not solids):
@@ -84,6 +87,8 @@ def _chart(model, dimension, sizing):
                "normals": normals, "regions": owners,
                "volumes": {t: model.occ.getMass(3, t) for t in solids}}
     support["sectors"] = acute_sectors(model, support)
+    if controls is not None:
+        resolve_controls(model, support, norm, controls)
     if curvature:
         return norm, _basis(norm.normalize(np.vstack(probes))), support, curvature
     support["chart_decimals"] = decimals
@@ -226,7 +231,11 @@ def generate_linear(gmsh, request, preparation):
     model = gmsh.model
     source = model.getCurrent()
     dimension, sizing = request["dimension"], request["sizing"]
-    norm, frame, support, curvature = _chart(model, dimension, sizing)
+    try:
+        controls = MeshControls.from_dict(request["controls"]) if "controls" in request else None
+    except ValueError as exc:
+        raise MesherError("invalid_request", str(exc)) from exc
+    norm, frame, support, curvature = _chart(model, dimension, sizing, controls)
     h = sizing_envelope(sizing["h_max_rel"], h_min=sizing["h_min_rel"])
     optimization = {"Mesh.Optimize": 1, "Mesh.OptimizeNetgen": 0, "Mesh.OptimizeThreshold": .5}
     for option, value in optimization.items():
@@ -236,9 +245,12 @@ def generate_linear(gmsh, request, preparation):
         gmsh.option.setNumber("Mesh." + key, value)
     if curvature:
         _occ_chart(gmsh, Path(request["output_dir"])/"support.brep", norm, frame, support)
-        lower = configure_sizing(gmsh, support, sizing, curvature)
+    if curvature or (controls and controls.entity_sizing):
+        lower = configure_sizing(gmsh, support, sizing, curvature, controls)
+    fixed = apply_seeds(model, support)
+    if curvature:
         mesh_fans(gmsh, support, sizing, lower)
-    grade_acute_traces(model, support["sectors"])
+    grade_acute_traces(model, support["sectors"], fixed)
     model.mesh.generate(dimension)
     if dimension == 3 and support.get("radial_faces"):
         # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.

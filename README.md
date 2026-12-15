@@ -78,6 +78,36 @@ proven acute corner. The 0.025 floor still applies to all other corners and to S
 0 for publication, 2 for invalid or unsupported requests, 3 for geometry or
 verification failure, 4 for backend or resource failure and 130 for cancellation.
 
+## CAD controls and quality screening (GEN-03, PR-A)
+
+The optional `MeshRequest.controls` accepts a frozen `MeshControls` or its JSON object.
+Use tags from the conformal CAD import recorded in `support`. A different CAD revision
+may assign different tags. For example, save this as `controls.json` to request
+eight segments on edge 1 and a local cap of 3% of the diameter on face 2.
+
+```json
+{"edge_divisions":[{"edge_tags":[1],"divisions":8}],
+ "entity_sizing":[{"dimension":2,"entity_tags":[2],"h_max_rel":0.03}]}
+```
+
+```console
+caelab-mesher mesh domain.step -o screened --controls-file controls.json --criteria-profile general_linear
+caelab-mesher reopen --verify-assets screened
+```
+
+Omit `circumferential_divisions` on a washer to select an even segment count
+from the rim's turning and chord limits. An explicit count remains fixed and
+can fail verification. Global curvature rules also refine local high-curvature
+regions through Gmsh's curvature sizing.
+
+`MeshRequest.criteria` accepts `general_linear`, `radioss_explicit`, `calculix_structural`,
+a frozen `QualityCriteria` or its JSON object. Use `--criteria-file profile.json` for a
+custom profile. Inspect `summary.criteria_evaluation` for the mean penalty (lower is
+better), failing IDs and per-entity results. Presets warn by default. A custom
+`"strict": true` prevents publication on any failure. Existing geometry and signed
+quality gates always apply. See the [control schema, metric definitions and sources](docs/commercial-and-academic-meshing-reference.md)
+for curvature, washer sizing, locks, solver limitations and the phase roadmap.
+
 ## Reopen saved reports
 
 ```bash
@@ -95,6 +125,8 @@ CAELAB_MESHER_RECOVERY_DIR=~/saved python -m pytest -m recovery
 ```
 
 The suite includes an AST dependency-boundary test (no Qt, host-application or solver-layer imports) and a forbidden-marker scan.
+Control and criteria tests cover all six linear quality families, fresh planar and
+curved CAD regeneration, saved edge counts, CLI errors and verified reopening.
 
 ## Environment variables
 
@@ -110,7 +142,7 @@ The suite includes an AST dependency-boundary test (no Qt, host-application or s
 
 | Repository | Owned Scope | Current Status |
 |---|---|---|
-| **caelab-mesher** (this repo) | Qt-free, host-free standalone CAD mesher, recovery reopen CLI, and C++20/OCCT kernels | **Stage 2 active** (`PR #2`, Apache-2.0, `PRIVATE`) |
-| `caelab-prep` | Canonical shared CAE core, desktop preprocessor GUI, solver gates, adoption & Undo | Active (`PR #102` merged) |
-| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO, Windows bundle | Active (`PR #151` merged) |
-| Upstream equivalence reference repo | Original-product equivalence benchmarks, `RESTORED_DERIVED` & oracle records | Transitioning to reference role (`Stage 3A` pending) |
+| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 1 PR #8 merged. GEN-03 PR-A adds `MeshControls` and `QualityCriteria`. |
+| `caelab-prep` | Shared CAE core, desktop preprocessor GUI, solver gates, adoption and undo | PR #106 merged. Consumes the public `caelab-mesher` package. |
+| `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO and Windows bundle | PR #151 merged. |
+| Upstream equivalence reference repo | Original-product equivalence benchmarks and reference records | Stage 3A PR #31 merged. |
