@@ -58,12 +58,14 @@ class MeshResult:
     diagnostics: tuple[Mapping, ...]
     summary: Mapping
     calculix_path: Path | None = None
+    sidecar_path: Path | None = None
 
     def to_dict(self):
         return {"mesh_path": str(self.mesh_path), "report_path": str(self.report_path),
                 "manifest_sha256": self.manifest_sha256,
                 "diagnostics": _convert(self.diagnostics, dict, list),
                 "summary": _convert(self.summary, dict, list),
+                "sidecar_path": str(self.sidecar_path) if self.sidecar_path else None,
                 "calculix_path": str(self.calculix_path) if self.calculix_path else None}
 
 
@@ -86,9 +88,14 @@ def _validate(r):
         raise MesherError("invalid_request", "Expected MeshRequest with Sizing")
     if type(r.dimension) is not int or r.dimension not in (2, 3):
         raise MesherError("invalid_request", "Dimension must be 2 or 3")
-    strategies = ("auto", "tet", "hex-dominant") if r.dimension == 3 else ("tri", "quad-dominant")
-    for name, choices in (("strategy", strategies), ("interfaces", ("conformal", "independent")),
-                          ("order", (1, 2)), ("msh_version", ("4.1", "2.2")), ("calculix", (True, False))):
+    if (isinstance(r.strategy, str) and r.strategy.endswith("-dominant")) or (r.calculix and r.dimension != 3):
+        raise MesherError("unsupported_profile", "Only simplex strategies and 3D CalculiX export are supported")
+    for name, choices in (("interfaces", ("conformal",)), ("order", (1, 2)), ("msh_version", ("4.1", "2.2"))):
+        value = getattr(r, name)
+        if type(value) is not type(choices[0]) or value not in choices:
+            raise MesherError("unsupported_profile", f"Unsupported {name}, expected one of {choices}")
+    strategies = ("auto", "tet") if r.dimension == 3 else ("tri",)
+    for name, choices in (("strategy", strategies), ("calculix", (True, False))):
         value = getattr(r, name)
         if type(value) is not type(choices[0]) or value not in choices:
             raise MesherError("invalid_request", f"Invalid {name}", {"allowed": list(choices)})
@@ -105,9 +112,6 @@ def _validate(r):
         sizing[key] = float(value)
     if r.sizing.h_min_rel is not None and r.sizing.h_min_rel > r.sizing.h_max_rel:
         raise MesherError("invalid_request", "Minimum relative size exceeds maximum")
-    if (r.order != 1 or r.strategy.endswith("-dominant") or r.interfaces != "conformal"
-            or r.msh_version != "4.1" or r.calculix and r.dimension != 3):
-        raise MesherError("unsupported_profile", "Phase 1 supports conformal linear Tri3/Tet4, ASCII 4.1 and C3D4")
     try:
         source, output = Path(r.source).expanduser().resolve(), Path(r.output).expanduser().absolute()
         if not source.is_file() or source.suffix.lower() not in (".step", ".stp", ".brep", ".brp", ".igs", ".iges"):
@@ -160,4 +164,5 @@ def mesh(request: MeshRequest, *, progress=None, cancel=None) -> MeshResult:
         raise MesherError("verification_failed", str(exc)) from exc
     return MeshResult(output / "mesh.msh", output / "report.json", digest,
                       _convert(diagnostics, MappingProxyType, tuple), _convert(summary, MappingProxyType, tuple),
-                      output / "mesh.inp" if request.calculix else None)
+                      output / "mesh.inp" if request.calculix else None,
+                      output / "mesh.msh22.meta.json" if request.msh_version == "2.2" else None)

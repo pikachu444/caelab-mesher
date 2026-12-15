@@ -1,9 +1,10 @@
-"""Stage the linear CAD profile privately, then publish a verified folder."""
+"""Stage the conformal CAD profile privately, then publish a verified folder."""
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
 from ..adapters.gmsh_backend import GmshBackend
+from ..adapters.msh_writer import read_msh_package, write_msh22
 from ..assets import sha256_file
 from ..errors import MesherError
 from ..reports import reopen_report, write_linear_report
@@ -18,13 +19,24 @@ def generate(source, output, options, unit, checkpoint, event):
         checkpoint("cad", 0)
         raw, captured, digest, msh = GmshBackend().generate_linear(
             source, tmp, dimension=options["dimension"], sizing=options["sizing"],
-            seed=options["seed"], controls=options.get("controls"), cancel_event=event)
+            seed=options["seed"], order=options["order"], controls=options.get("controls"), cancel_event=event)
         checkpoint("surface", 1)
         if sha256_file(captured) != digest:
             raise MesherError("verification_failed", "Captured input changed")
         shutil.copyfile(captured, package / captured.name)
-        shutil.copyfile(msh, package / "mesh.msh")
-        mesh = read_candidate(package / "mesh.msh", raw)
+        path = package / "mesh.msh"
+        curved = options["order"] == 2
+        mesh = read_candidate(msh, raw, options["order"])
+        if options["msh_version"] == "2.2":
+            write_msh22(path, mesh)
+            reopened = read_msh_package(path)
+            if any(reopened[k] != mesh[k] for k in ("nodes", "blocks", "node_entities", "entities", "physical_groups")):
+                raise ValueError("MSH 2.2 package changed the CAD complex")
+            mesh.update(reopened)
+        else:
+            shutil.copyfile(msh, path)
+            if sha256_file(path) != sha256_file(msh):
+                raise ValueError("MSH bytes changed while staging")
         checkpoint("volume" if options["dimension"] == 3 else "surface_only", 2)
         count = sum(len(b["ids"]) for b in mesh["blocks"] if b["dimension"] == options["dimension"])
         if options["budget"] is not None and count > options["budget"]:
@@ -34,13 +46,21 @@ def generate(source, output, options, unit, checkpoint, event):
         optimization = raw["optimization"]
         if options["dimension"] == 3 and optimization["stage4"]["tetrahedra_after"] != count:
             raise ValueError("Stage 4 count differs from the saved volume mesh")
-        checkpoint("linear_order", 4)
+        checkpoint("quadratic_order" if curved else "linear_order", 4)
+        verification = {"msh_version": mesh["format_version"], "round_trip": True}
+        if curved:
+            verification["bernstein"] = summary["high_order"]
         if options["calculix"]:
             rounded = write_include(package / "mesh.inp", mesh)
             summary["calculix"] = verify(rounded, raw["support"], options)
+            verification["calculix"] = {"type": "C3D10" if curved else "C3D4",
+                                         "connectivity_bijection": True, "positive_jacobians": True}
         checkpoint("export", 5)
-        diagnostics = [{"code": "linear_profile", "severity": "info",
+        diagnostics = [{"code": "quadratic_profile" if curved else "linear_profile", "severity": "info",
                         "message": "Sampled CAD and incidence checks. Full CAD certification pending."}]
+        if curved and summary["high_order"]["damped_nodes"]:
+            diagnostics.append({"code": "curvature_backtracked", "severity": "warning",
+                                "message": "Damped shared midsides. See high_order for factors and CAD target gap."})
         if any(s.get("criteria_evaluation", {}).get("off_count") for s in (summary, summary.get("calculix", {}))):
             diagnostics.append({"code": "criteria_off", "severity": "warning",
                                 "message": "Review criteria_evaluation for failing element IDs and metrics."})
@@ -51,8 +71,11 @@ def generate(source, output, options, unit, checkpoint, event):
                   "source_sha256": digest, "length_unit": unit, "options": options,
                   "strategy": "tet" if options["dimension"] == 3 else "tri",
                   "summary": summary, "diagnostics": diagnostics,
-                  "certification": {"geometry": "carrier_and_measure_checks", "order": "linear",
-                                    "orientation": "every_triangle_at_projected_centroid",
+                  "verification": verification,
+                  "certification": {"geometry": "carrier_and_measure_checks",
+                                    "order": "quadratic" if curved else "linear",
+                                    "orientation": ("centroid_frame_and_projected_gauss_normals" if curved
+                                                    else "every_triangle_at_projected_centroid"),
                                     "deviation_denominator": "entity_size_cap",
                                     "optimization": optimization,
                                     "cad_angle_limits": summary["cad_angle_limits"]},

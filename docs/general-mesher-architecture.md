@@ -422,7 +422,7 @@ On failure, backtrack along CAD parameters, redistribute shared midsides, optimi
 
 **Certified complex → immutable package.** Write MSH 4.1 by default. Stage 6 owns the MSH 2.2 writer and a versioned sidecar for entity, multiple group, interface and parameter data the older representation cannot preserve. Reject unrepresentable requests when a lossless reconstruction is unavailable. Reopen both versions with independent readers.
 
-**Reader status.** `adapters/msh_worker.py` reads ASCII 4.1 and 2.2. `pyramid_free_stream.py` provides bounded binary 4.1 I/O. The Phase 1 publisher requires 4.1 for entity and node ownership.
+**Reader status.** `adapters/msh_worker.py` reads ASCII 4.1 and raw 2.2. `pyramid_free_stream.py` provides bounded binary 4.1 I/O. PR-C1 adds `adapters/msh_writer.py` for ASCII 2.2 and its mandatory package companion.
 
 For a requested CalculiX include, map ordered connectivity by reference-node coordinates and oriented subentities. Verify bijections, side labels, element family and units with asymmetric test elements. `calculix_blocks.py` `ccx_element_block` formats the supplied order. Reparse rounded output and rerun geometric and quality gates on the actual coordinates. Reject incompatible families. A verified include makes no statement about a complete solver model.
 
@@ -430,7 +430,7 @@ A versioned neutral JSON report records input SHA-256, normalized options, lengt
 
 ### Public Python and CLI contract
 
-`caelab_mesher.pipeline` is a thin public facade over application orchestration. The dependency test enforces base → reconstruction → adapters → application → pipeline → CLI. Geometry engines load in isolated generation workers. The CLI retains `--version`, `native` and `reopen` alongside `mesh`. The example below illustrates the eventual order-2 contract. For a runnable linear example see the [README](../README.md#generate-a-linear-mesh-phase-1).
+`caelab_mesher.pipeline` is a thin public facade over application orchestration. The dependency test enforces base → reconstruction → adapters → application → pipeline → CLI. Geometry engines load in isolated generation workers. The CLI retains `--version`, `native` and `reopen` alongside `mesh`. The example below uses the PR-C1 order-2 contract. For a linear example see the [README](../README.md#generate-a-linear-mesh-phase-1).
 
 ```python
 from pathlib import Path
@@ -730,6 +730,124 @@ The Phase 2 exit criteria are recorded below.
 3. Freeze target templates behind explicit compatibility paths while removing them from automatic dispatch. Quarantine the reference `mesher_v3` template routes in the migration plan. Do not copy or depend on them. Their owner can deprecate them separately after neutral API parity. Preserve existing report readers. **Exit** when all nine repair entry points delegate or are retired, no automatic route depends on a fixture signature, and positive and negative invariant tests pass without a regressed gate.
 
 ### Phase 3 — General hybrid generation and curved release
+
+**[GEN-05 PR-C1](https://github.com/pikachu444/caelab-mesher/issues/13) implemented.**
+Public generation supports conformal Tri3/Tet4 and Tri6/Tet10, with an
+optional C3D4 or C3D10 volume include. Use `tri` for a surface and `auto`
+or `tet` for a volume. Both orders support ASCII 4.1 and 2.2. Dominant
+strategies, independent interfaces and surface includes remain unsupported.
+The Phase 1 limitations on sheet ownership and input units still apply.
+
+**Reference spaces and proof.** `reconstruction/high_order_quality.py`
+uses the [Gmsh node order](https://gmsh.info/doc/texinfo/gmsh.html#Node-ordering).
+Each factor is a simplex or the interval $[-1,1]$. Complete a serendipity
+quadrilateral face at its centre with half the sum of the four edge values
+minus a quarter of the sum of the four corners. For Hex20 the body value
+is the sum of the twelve edge values minus the sum of the eight corner
+values, divided by four. Apply quadratic Lagrange-to-Bernstein conversion
+in each factor. A midpoint control is twice its nodal value minus the
+average of its endpoints. Form derivative nets by differencing controls.
+The product of Bernstein basis functions at indices $a,b$ has index
+$a+b$ and multiplier $M(a)M(b)/M(a+b)$, where $M$ is the product of
+factor multinomials. This gives the following determinant degrees.
+
+| Gmsh family | Factor degrees | Audit samples per cell |
+|---|---|---:|
+| Tri6 | 2 | 9 |
+| Tet10 | 3 | 4 + 27 |
+| Quad8, Quad9 | 3 × 3 | 9 |
+| Hex20, Hex27 | 5 × 5 × 5 | 27 |
+| Wedge15 | 4 on the triangle, 5 axially | 27 |
+
+Clear powers of two in the stored coordinate and normal rows, and clear
+the rational basis denominators. Every determinant coefficient sign is
+then an integer comparison. The Stage 5 rule `p2-bernstein-gl3-v1` uses
+the four symmetric tetrahedral samples first, followed by the three-point
+product in lexicographic order, collapsing only simplex factors. A positive
+coefficient hull proves all point signs. Ambiguous hulls, small floating
+samples and explicit `exact=True` requests evaluate each point separately
+in $\mathbb Q(\sqrt{5})$ or $\mathbb Q(\sqrt{15})$. Opposite signs require
+an integer comparison of squares. Quadrature for the measure includes the
+collapse weights. The Jacobian test always uses the uncollapsed derivative.
+
+An ambiguous net is bisected at a longest edge in the product of barycentric
+frames. The binomial expansion of repeated midpoint arguments implements
+de Casteljau subdivision with a common power-of-two denominator. The default
+limits are 16 levels and 2,048 bisections per cell. A nonpositive corner or
+rule value proves invalidity. Reaching a limit without proof returns
+`unresolved`. Either condition prevents acceptance. Reported extrema are
+floating approximations of the exact bounds, divided by $h^d$ with the same
+global $h$ as the linear report. Direct kernel calls default to RMS edge
+length. The surface determinant uses a fixed oriented unit normal for each
+element. The proof concerns that projection and rules out loss of rank.
+
+**Elevation and recovery.** The isolated worker retains the Stage 4 corner
+complex. It registers undirected edges from curves through faces to volumes,
+so the lowest-dimensional carrier owns each unique midside. It evaluates
+curve parameter midpoints with distinct periodic endpoints, checks closest
+surface projections against the original trims and starts free volume
+edges at their chord midpoints. A failed trial halves the displacements
+on the affected edges and rechecks their complete stars. After twelve
+halvings a final common straight trial tests the affine limit. The mesh
+always keeps its quadratic connectivity.
+
+Where three curved directions meet at a tetrahedral corner, moving a free
+interior midpoint elsewhere cannot fix the sign at that corner. For rejected
+volume stars `tet_optimizer.curved_midside_trial` can redistribute face
+midsides in their own CAD charts. Parameter increments are scaled by chord
+length divided by tangent speed. Each step component is bounded by 0.18.
+The objective penalizes sample determinants below 30% of the parent and SJ
+below 0.045, plus a $10^{-3}$ squared step penalty. Cofactors supply the
+determinant derivatives. A bounded 64-iteration solve proposes positions.
+The adapter checks trim membership and all incident cells again. These
+targets guide search and do not change the admission thresholds.
+
+The report distinguishes damping steps, redistributed nodes, retained
+factors, distance from the target and actual carrier residual. Reproject
+any retained damped CAD node for the same $10^{-7}$ residual gate. Excess
+residual or an unresolved sign fails publication. Surface checks use the
+original plane or the projected centroid frame of each incident sector.
+On curved models the nine interior samples also check projected CAD normals,
+trim and deviation. No singular UV cross product at a pole is normalized.
+Verification checks every interpolation ID and the oriented corner complex,
+including paired seams. It integrates the curved area or volume separately.
+The quality screen uses curved SJ, SICN and determinant values. Length,
+skew and angle diagnostics use the corner skeleton. A ratio $r_e<0.10$
+fails. Percentile misses remain visible in the report.
+
+**Publication.** `read_msh_package` reads 4.1 directly. For 2.2 it binds
+`mesh.msh22.meta.json` (schema `caelab-msh22-sidecar-v1`) to the MSH
+SHA-256. It restores signed entity boundaries, node ownership, group
+memberships and ordered blocks by element ID, even for repeated block keys.
+The wire version is 2.2. The round trip covers the complete neutral
+`read_msh` structure. The raw reader does not retain arbitrary SDK data
+sections or parametric coordinates. The canonical report binds both files.
+CalculiX permutations follow the reference coordinates in
+[`calculix_blocks.py`](../src/caelab_mesher/adapters/calculix_blocks.py),
+checked against the solver's [tetrahedron](https://github.com/Dhondtguido/CalculiX/blob/master/src/shape10tet.f),
+[brick](https://github.com/Dhondtguido/CalculiX/blob/master/src/shape20h.f)
+and [prism](https://github.com/Dhondtguido/CalculiX/blob/master/src/shape15w.f)
+definitions. The public include verifier reverses the C3D10 permutation,
+checks every ID and reruns the gates on the actual decimal coordinates.
+
+**PR-C1 regeneration evidence.** Windows, Gmsh 4.15.2, one thread,
+seed 17, relative size 0.12. The cone in `test_quadratic_periodic_regeneration`
+needed one backtracking step. The surface solve repositioned 37 midsides.
+All 21,781 triangle and tetrahedron maps passed, with no retained damping.
+Under the oblique rotation, translation and scales 0.01, 1 and 100, the
+maximum midpoint residual divided by its carrier cap stayed below
+$1.23\times10^{-11}$. The largest sampled curved surface gap divided by
+the face cap across the four runs was below 0.0041. A separate BREP torus
+with major and minor radii 3 and 1 produced 28,350 Tri6 and 94,376 Tet10
+cells, with 131,719 shared edge IDs and no damping. These are individual
+regeneration checks. They do not establish the full Section 3 matrix.
+
+**Still open.** Mixed generation and interface compatibility belong to
+PR-C2. A sampled CAD check does not enclose all one-sided normal limits at
+a singular vertex, prove boundary injectivity, bound continuous Hausdorff
+distance or exclude arbitrary inter-cell overlaps. Those release gates,
+the complete benchmark matrix and scaling qualification remain open.
+The original Phase 3 exit criteria follow.
 
 1. Build sector-aware assembly decomposition, compatible sweep maps, field-guided blocks, transition checks and residual constrained fill on the Stage 2 traces and Stage 4 transactions. Require the sweepable-volume target and a tested general fallback on non-sweepable regions.
 2. Add shared P2, Q2 and serendipity nodes, exact point signs, whole-element bounds and chart-space recovery. Test false-positive quadrature examples and near-zero signs with independent arithmetic. Enable each mixed interface only after its trace space, orientation and rule are covered.

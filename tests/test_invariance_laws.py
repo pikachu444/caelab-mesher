@@ -193,7 +193,7 @@ def _compare_regeneration(current, base, i):
                                            err_msg=f"{i} {family} {tag} {metric}")
 
 
-def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False, controls=None):
+def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False, controls=None, order=1):
     gmsh = pytest.importorskip("gmsh")
     source = folder / f"{name}.brep"
     gmsh.initialize(readConfigFiles=False)
@@ -221,8 +221,19 @@ def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False
         gmsh.finalize()
     result = mesh(MeshRequest(source, folder/name, dimension=dimension, declared_unit="mm",
                               strategy="tet" if dimension == 3 else "tri", sizing=Sizing(.12), seed=17,
-                              controls=controls))
+                              controls=controls, order=order))
     return result.summary
+
+
+@pytest.mark.gmsh
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_quadratic_periodic_regeneration(tmp_path, collapsed):
+    base = _curved_profile(tmp_path, "baseline", 3, 1., None, order=2, collapsed=collapsed)
+    for i, scale in enumerate(SCALES):
+        current = _curved_profile(tmp_path, f"moved{i}", 3, scale, ROTATIONS[2], order=2, collapsed=collapsed)
+        assert current["high_order"]["max_target_gap_over_h"] < 1e-7
+        assert current["counts"]["tet10"] > 0
+        _compare_regeneration(current, base, i)
 
 
 @pytest.mark.gmsh

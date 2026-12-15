@@ -3,7 +3,7 @@
 A standalone, geometry-bound finite element mesher for the CAELab toolchain. It has no Qt dependency and is licensed under Apache-2.0.
 
 - **Inputs**: CAD geometry (`STEP` / `BREP` / `IGES`)
-- **Outputs**: neutral meshes (`MSH 4.1`), diagnostics JSON, and CalculiX mesh includes
+- **Outputs**: neutral meshes (ASCII MSH 4.1 or 2.2 with metadata), diagnostics JSON, and CalculiX mesh includes
 - **Backends**: [Gmsh](https://gmsh.info) (required) and [Netgen/NGSolve](https://ngsolve.org) (optional), plus optional Open CASCADE command-line tools
 - **Status**: Stage 2 clean extraction (CONS-02). See [docs/extraction-report.md](docs/extraction-report.md).
 
@@ -49,8 +49,7 @@ OCC geometry, including circular holes, periodic faces, cones and fillets. Use a
 single free patch, a solid skin or conformal solids. Use `tri` for dimension 2
 and `auto` or `tet` for dimension 3. STEP and IGES import in millimetres. BREP
 requires the actual coordinate unit (`mm`, `cm` or `m`). The worker preserves that unit.
-Independent interfaces, dominant families, order 2, MSH 2.2
-publication and surface includes return errors.
+Independent interfaces, dominant families and surface includes return errors.
 
 The maximum target is `h_max_rel` times the intrinsic diameter. On curved CAD the
 diameter uses sampled support points. Curvature and turning caps reduce the
@@ -66,7 +65,7 @@ do not certify the entire surface. The optional integer `budget` limits the publ
 element count. A progress callback receives `(stage, completed, 6)`. Cancellation
 accepts a predicate or event and raises `pipeline.CancelledError`, a `MesherError`.
 
-Success publishes the captured CAD, ASCII 4.1 `mesh.msh`, optional C3D4 `mesh.inp`,
+The default profile publishes the captured CAD, ASCII 4.1 `mesh.msh`, optional C3D4 `mesh.inp`,
 canonical `report.json` and detached `manifest.sha256`. The report contains the sorted
 asset hashes. Keep the returned digest separately to identify the original package.
 Acceptance covers the [Phase 1 checks](docs/general-mesher-architecture.md#phase-1--one-pipeline-and-dimensionless-core).
@@ -77,6 +76,44 @@ proven acute corner. The 0.025 floor still applies to all other corners and to S
 `mesh` prints one JSON object on stdout and progress on stderr. Exit codes are
 0 for publication, 2 for invalid or unsupported requests, 3 for geometry or
 verification failure, 4 for backend or resource failure and 130 for cancellation.
+
+## Generate and reopen a quadratic mesh (GEN-05, PR-C1)
+
+```console
+caelab-mesher mesh domain.step -o curved --order 2 --msh-version 2.2 --calculix
+caelab-mesher mesh sheet.brep --unit mm -o patch --dimension 2 --strategy tri --order 2
+caelab-mesher reopen --verify-assets curved
+```
+
+```python
+from pathlib import Path
+from caelab_mesher.pipeline import MeshRequest, mesh
+from caelab_mesher.adapters.msh_writer import read_msh_package
+
+result = mesh(MeshRequest(Path("domain.step"), Path("curved-api"),
+                          order=2, msh_version="2.2", calculix=True))
+data = read_msh_package(result.mesh_path)
+print(result.sidecar_path, result.calculix_path, result.summary["high_order"])
+```
+
+Both orders support either MSH version. Keep `mesh.msh22.meta.json` beside
+`mesh.msh` for 2.2. A raw 2.2 reader sees the elementary tag and first
+physical tag. The package reader restores the rest of the 4.1 reader's
+entity, ownership and group data. The detached manifest covers the companion.
+
+Order 2 shares one node per edge across Line3, Tri6 and Tet10. The worker
+evaluates curve parameters and projects surface midsides onto trimmed CAD.
+If projection folds a cell, the worker damps the shared displacement and can
+redistribute midsides in the surface chart. It refuses unresolved cells or
+excessive CAD residuals. Inspect `summary.high_order` for backtracking,
+redistribution, remaining damping factors and normalized projection errors.
+The verifier repeats the signed checks on the serialized MSH and on the
+rounded C3D10 include after reversing its node permutation.
+
+The [quadratic certificate](docs/general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
+covers local Jacobians over each entire reference cell. Orientation against
+varying CAD normals and CAD distance are sampled. Global overlap and
+continuous CAD error bounds remain open. Mixed-family generation is pending.
 
 ## CAD controls and quality screening (GEN-03, PR-A)
 
@@ -174,6 +211,10 @@ arrays, transformed decisions, failed CAD checks and the three replay guards.
 The suite includes an AST dependency-boundary test (no Qt, host-application or solver-layer imports) and a forbidden-marker scan.
 Control and criteria tests cover all six linear quality families, fresh planar and
 curved CAD regeneration, saved edge counts, CLI errors and verified reopening.
+The quadratic tests compare seven sets of reference gradients with Gmsh,
+exercise cancellation and subdivisions, and regenerate curved periodic solids
+at three scales. They also check shared midsides, both MSH versions, sidecar
+tampering and the three quadratic CalculiX permutations.
 
 ## Environment variables
 
@@ -189,7 +230,7 @@ curved CAD regeneration, saved edge counts, CLI errors and verified reopening.
 
 | Repository | Owned Scope | Current Status |
 |---|---|---|
-| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 1 PR #8 merged. GEN-03 PR-A adds `MeshControls` and `QualityCriteria`. |
+| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 2 complete. GEN-05 PR-C1 adds quadratic simplices and MSH 2.2 packages. |
 | `caelab-prep` | Shared CAE core, desktop preprocessor GUI, solver gates, adoption and undo | PR #106 merged. Consumes the public `caelab-mesher` package. |
 | `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO and Windows bundle | PR #151 merged. |
 | Upstream equivalence reference repo | Original-product equivalence benchmarks and reference records | Stage 3A PR #31 merged. |

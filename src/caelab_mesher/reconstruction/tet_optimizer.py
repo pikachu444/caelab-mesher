@@ -40,6 +40,54 @@ class ChartConstraint(Protocol):
     def in_trim(self, u: np.ndarray) -> bool: ...
 
 
+def curved_midside_trial(points, cells, moving, chart):
+    """Return a chart-constrained Tet10 trial on the union of the moving stars.
+
+    The callback maps two dimensionless steps per surface node to positions
+    and tangent rows. Freeze the parent determinant and target a fraction
+    of it, with extra margin above the SJ floor. Only the caller's complete
+    Bernstein, trim and incidence checks can accept a trial.
+    """
+    from scipy.optimize import minimize
+    from .high_order_quality import tet10_sample_gradients
+
+    gradients = tet10_sample_gradients()
+    nodes, inverse = np.unique(cells, return_inverse=True)
+    local = inverse.reshape(cells.shape)
+    variables = np.searchsorted(nodes, moving)
+    xyz = points[nodes].copy()
+    parent = xyz[local[:, 1:4]]-xyz[local[:, :1]]
+    h = np.linalg.norm(parent, axis=2).mean(axis=1)
+    reference = np.linalg.det(parent/h[:, None, None])[:, None]
+    if not np.all(reference > 0):
+        raise ValueError("Nonpositive affine parent in quadratic star")
+
+    def objective(x):
+        xyz[variables], tangent = chart(x.reshape(-1, 2))
+        p = (xyz[local]-xyz[local[:, :1]])/h[:, None, None]
+        j = gradients @ p[:, None]
+        cof = np.cross(np.roll(j, -1, axis=2), np.roll(j, -2, axis=2))
+        det = (cof[:, :, 0]*j[:, :, 0]).sum(axis=-1)
+        lengths = np.linalg.norm(j, axis=-1)
+        scale = lengths.prod(axis=-1)
+        deficit = np.minimum(det/reference-.30, 0.)
+        shape = np.minimum((det-.045*scale)/reference, 0.)
+        unit_gradient = np.divide(j, lengths[..., None]**2, out=np.zeros_like(j),
+                                  where=lengths[..., None] > 0)
+        derivative = (deficit/reference)[..., None, None]*cof
+        derivative += (shape/reference)[..., None, None]*(cof-.045*scale[..., None, None]*unit_gradient)
+        force = np.einsum("qjn,bqjk->bnk", gradients, derivative)/h[:, None, None]
+        total = np.zeros_like(xyz)
+        np.add.at(total, local, force)
+        grad = np.einsum("ijk,ik->ij", tangent, total[variables]).ravel()
+        return .5*((deficit**2).sum()+(shape**2).sum()+1e-3*(x @ x)), grad+1e-3*x
+
+    initial = np.zeros(2*len(moving))
+    trial = minimize(objective, initial, method="L-BFGS-B", jac=True, bounds=[(-.18, .18)]*len(initial),
+                     options={"maxiter": 64, "ftol": 1e-13})
+    return chart(trial.x.reshape(-1, 2))[0]
+
+
 def _softplus(z, beta):
     return np.maximum(z, 0.)+np.log1p(np.exp(-np.abs(beta*z)))/beta
 

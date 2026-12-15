@@ -2,7 +2,7 @@
 
     caelab-mesher --version          package, native kernel and SDK versions
     caelab-mesher native             where the native kernel library was found
-    caelab-mesher mesh CAD -o DIR    publish a verified linear mesh
+    caelab-mesher mesh CAD -o DIR    publish a verified simplex mesh
     caelab-mesher reopen PATH...     reopen saved report JSON files or packages
 """
 from __future__ import annotations
@@ -137,9 +137,9 @@ def _main(argv, parser_type):
     generate.add_argument("--h-min-rel", type=float)
     generate.add_argument("--deviation-over-h", type=float, default=.02)
     generate.add_argument("--gradation", type=float, default=.25)
-    generate.add_argument("--order", type=int, default=1)
-    generate.add_argument("--msh-version", default="4.1")
-    generate.add_argument("--calculix", action="store_true")
+    generate.add_argument("--order", type=int, default=1, help="1 (linear) or 2 (shared quadratic edges)")
+    generate.add_argument("--msh-version", default="4.1", help="ASCII 4.1 or 2.2 with a metadata sidecar")
+    generate.add_argument("--calculix", action="store_true", help="write a C3D4 or C3D10 volume include")
     generate.add_argument("--seed", type=int, default=0)
     generate.add_argument("--unit")
     generate.add_argument("--controls-file", metavar="PATH", help="JSON CAD mesh controls")
