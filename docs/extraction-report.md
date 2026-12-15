@@ -213,9 +213,16 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
 
-**PR-C2 targeted checks, 2026-12-15.** Windows reported
+**PR-C2 verification, 2026-12-15.** Windows reported
 `403 passed in 147.74s (0:02:27)` across dependency boundaries, forbidden
 markers, high-order quality, the C1 package suite and the new hybrid suite.
+The full runs on implementation commit `522868d92718a165eac4d22aac50f2bb9e3af952`
+ran sequentially and collected 842 cases each. Windows reported
+`835 passed, 7 skipped in 472.74s (0:07:52)`. WSL Ubuntu reported
+`831 passed, 11 skipped in 430.02s (0:07:10)`. Both environments skipped
+six Netgen cases and one recovery archive case. WSL skipped an additional
+four native-kernel cases because its optional build was absent.
+
 See the [regeneration results](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
 for family counts, weighted fractions and measured transformation drift.
 The C2 include checks are file and numerical read-backs. No native solver
