@@ -32,6 +32,8 @@ _CCX = {
     (18, 3, 2, 15): "C3D15",
 }
 
+CCX_TYPES = {kind: name for (kind, _, _, _), name in _CCX.items()}
+
 # Each tuple lists zero-based Gmsh slots in CalculiX order. References:
 # Gmsh manual 10.2 and CCX shape10tet, shape20h, shape15w. Coordinates
 # below are in CCX order, corresponding one-for-one to the slots listed.

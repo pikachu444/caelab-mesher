@@ -23,7 +23,7 @@ _PYRAMID = ((0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4))
 FAMILIES = {2: ("tri3", _TRI), 3: ("quad4", _QUAD), 4: ("tet4", _TET),
             5: ("hex8", _HEX), 6: ("wedge6", _WEDGE), 7: ("pyramid5", _PYRAMID),
             9: ("tri6", _TRI), 11: ("tet10", _TET), 16: ("quad8", _QUAD),
-            17: ("hex20", _HEX)}
+            17: ("hex20", _HEX), 18: ("wedge15", _WEDGE)}
 
 _CORNERS = {_TET: _TET_CORNERS, _HEX: _HEX_CORNERS, _WEDGE: _WEDGE_CORNERS,
             _PYRAMID: _PYRAMID_BASE}

@@ -143,3 +143,22 @@ def test_solver_order_and_continuations(family, corners, pairs, monkeypatch):
         output = "\n".join(lines).replace(",\n", ",").splitlines()
         assert [list(map(int, line.split(","))) for line in output] == [
             [tag, *row[list(order)]] for tag, row in zip(ids, rows)]
+
+
+@pytest.mark.parametrize("family", ["hex20", "hex27"])
+def test_packed_bernstein_products_equal_explicit_convolution(family):
+    from caelab_mesher.reconstruction.high_order_quality import _coefficients, _integers, _product_table
+
+    rng = np.random.default_rng(412)
+    points = rng.normal(size=(6, len(reference_nodes(family)), 3))
+    points[1] = 0.
+    points[2] *= 2.**-50
+    points[3] *= 2.**50
+    actual, denominator = _coefficients(family, points, None)
+    _, _, matrices, indices, factors, offsets, common = _product_table(family)
+    p, unit = _integers(points)
+    jac = [(matrix @ p)[:, ids].transpose(2, 0, 1) for matrix, ids in zip(matrices, indices)]
+    (a, b, c), (d, e, f), (g, h, i) = jac
+    det = a*(e*i-f*h) + b*(f*g-d*i) + c*(d*h-e*g)
+    assert denominator == common*unit**3
+    np.testing.assert_array_equal(actual, np.add.reduceat(det*factors, offsets, axis=1))

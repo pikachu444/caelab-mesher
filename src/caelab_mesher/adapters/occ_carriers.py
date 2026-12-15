@@ -259,7 +259,7 @@ def oriented_triangles(model, tag, rows, nodes):
     # Only the parameterization convention may be reversed as a whole.
     # A mixed sign is a fold or inconsistent connectivity, never a convention.
     if np.all(signed < 0):
-        return rows[:, [0, 2, 1]]
+        return rows[:, [0, *range(rows.shape[1]-1, 0, -1)]]
     if np.any(signed < 0):
         raise ValueError(f"Inconsistent CAD orientation on face {tag}")
     return rows
@@ -290,25 +290,31 @@ def projection_witnesses(model, nodes, support):
         # spacing that contradicts an explicit turning constraint.
         applied = support.get("applied_controls", {})
         limit = applied.get("curvature", {}).get(f"1:{tag}", {}).get("requested_turn_rad")
-        if limit is not None and tag in applied["edge_divisions"]:
+        inferred = tag in support.get("hybrid", {}).get("edge_divisions", {})
+        if limit is not None and (tag in applied["edge_divisions"] or inferred):
             derivatives = model.getDerivative(1, tag, t).reshape(-1, 3)
             a, b = derivatives[:-1], derivatives[1:]
             angles = np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), (a*b).sum(axis=1))
             # Account for the angular resolution of projected endpoints.
             if not np.isfinite(angles).all() or angles.max() > limit + 1e-7:
+                if tag not in applied["edge_divisions"]:
+                    raise ValueError(f"Sweep divisions exceed requested turning angle on curve {tag}")
                 raise MesherError("invalid_request", "Fixed divisions exceed requested turning angle",
                                   {"edge": tag, "turn_rad": limit})
         edges[tag] = {"chain": chain.tolist(), "points": values.tolist(),
                       "tangents": tangents.tolist(), "midpoints": midpoint.tolist()}
     for tag in support["areas"]:
-        rows = model.mesh.getElementsByType(2, tag)[1].reshape(-1, 3)
-        ids = np.unique(rows)
-        points = np.array([nodes[i] for i in ids])
-        projected, uv = _project(model, tag, points)
-        if model.isInside(2, tag, uv, True) != len(ids):
-            raise ValueError(f"Projected mesh vertex outside CAD trim on face {tag}")
-        triangles = np.array([[nodes[i] for i in row] for row in rows])
-        normals, centers = face_normals(model, tag, triangles)
-        faces[tag] = {"ids": ids.tolist(), "points": projected.tolist(),
-                      "normals": normals.tolist(), "centers": centers.tolist()}
+        for kind in (2, 3):
+            rows = model.mesh.getElementsByType(kind, tag)[1].reshape(-1, kind+1)
+            if not len(rows):
+                continue
+            ids = np.unique(rows)
+            points = np.array([nodes[i] for i in ids])
+            projected, uv = _project(model, tag, points)
+            if model.isInside(2, tag, uv, True) != len(ids):
+                raise ValueError(f"Projected mesh vertex outside CAD trim on face {tag}")
+            patch = np.array([[nodes[i] for i in row] for row in rows])
+            normals, centers = face_normals(model, tag, patch)
+            faces[f"{tag}:{kind}"] = {"ids": ids.tolist(), "points": projected.tolist(),
+                                      "normals": normals.tolist(), "centers": centers.tolist()}
     return {"edges": edges, "faces": faces}

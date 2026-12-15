@@ -256,7 +256,7 @@ def test_linear_22_and_unsupported_profiles(tmp_path, gmsh_sdk):
     assert result.sidecar_path.exists() and result.summary["counts"]["tet4"] > 0
     assert read_msh_package(result.mesh_path)["format_version"] == "2.2"
     for profile in (dict(order=3), dict(interfaces="independent"), dict(msh_version="4.0"),
-                    dict(strategy="hex-dominant"), dict(dimension=2, strategy="tri", calculix=True)):
+                    dict(strategy="quad-dominant"), dict(dimension=2, strategy="tri", calculix=True)):
         with pytest.raises(MesherError) as exc:
             mesh(MeshRequest(source, tmp_path/"rejected", **profile))
         assert exc.value.code == "unsupported_profile"

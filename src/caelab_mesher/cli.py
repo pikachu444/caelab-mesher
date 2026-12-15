@@ -2,7 +2,7 @@
 
     caelab-mesher --version          package, native kernel and SDK versions
     caelab-mesher native             where the native kernel library was found
-    caelab-mesher mesh CAD -o DIR    publish a verified simplex mesh
+    caelab-mesher mesh CAD -o DIR    publish a verified CAD mesh
     caelab-mesher reopen PATH...     reopen saved report JSON files or packages
 """
 from __future__ import annotations
@@ -131,7 +131,7 @@ def _main(argv, parser_type):
     generate.add_argument("source")
     generate.add_argument("-o", "--output", required=True)
     generate.add_argument("--dimension", type=int, default=3)
-    generate.add_argument("--strategy", default="auto")
+    generate.add_argument("--strategy", default="auto", help="2D: tri, quad-dominant. 3D: auto, tet, hex-dominant")
     generate.add_argument("--interfaces", default="conformal")
     generate.add_argument("--h-max-rel", type=float, default=.04)
     generate.add_argument("--h-min-rel", type=float)
@@ -139,7 +139,7 @@ def _main(argv, parser_type):
     generate.add_argument("--gradation", type=float, default=.25)
     generate.add_argument("--order", type=int, default=1, help="1 (linear) or 2 (shared quadratic edges)")
     generate.add_argument("--msh-version", default="4.1", help="ASCII 4.1 or 2.2 with a metadata sidecar")
-    generate.add_argument("--calculix", action="store_true", help="write a C3D4 or C3D10 volume include")
+    generate.add_argument("--calculix", action="store_true", help="write a CalculiX volume include, grouped by element type")
     generate.add_argument("--seed", type=int, default=0)
     generate.add_argument("--unit")
     generate.add_argument("--controls-file", metavar="PATH", help="JSON CAD mesh controls")

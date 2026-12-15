@@ -164,10 +164,53 @@ def _integers(values):
     return np.array([v*(denominator//d) for v, d in ratios], object).reshape(values.shape), denominator
 
 
+@lru_cache(None)
+def _brick_layout(family):
+    """Kronecker substitution for the three Bernstein polynomial products."""
+    runs = []
+    for degrees, rows in _basis(family):
+        # _indices enumerates the first barycentric exponent of each interval
+        # in increasing order. A product exponent is at most five per factor.
+        runs.append([(36*a[0]+6*a[2]+a[4], _weight(a, degrees)) for a in rows])
+    grid, degrees, *_ = _product_table(family)
+    factors = [_weight(a, degrees) for a in grid]
+    common = lcm(*factors)
+    return runs, np.array([common//v for v in factors], object)
+
+
+def _brick_coefficients(family, derivatives):
+    """Convolve integer nets without materializing 5,832 triples per cell.
+
+    Each determinant coefficient is a signed sum of at most 6*18**3
+    products. Reserve 17 bits above three weighted entry widths, including
+    a sign bit. Adding a half-radix bias to every slot then gives unsigned
+    digits with no carry, even for inverted or singular elements.
+    """
+    layout, factors = _brick_layout(family)
+    result = []
+    for cell in zip(*derivatives):
+        bound = max(abs(v) for row in cell for v in row.flat)*4  # degree (1,2,2) or a permutation
+        width = (3*bound.bit_length()+17+7)//8
+        shift = 8*width
+        vectors = []
+        for matrix, terms in zip(cell, layout):
+            vectors.append([sum((v*w) << (s*shift) for v, (s, w) in zip(column, terms))
+                            for column in matrix.T])
+        (a, b, c), (d, e, f), (g, h, i) = vectors
+        det = a*(e*i-f*h) + b*(f*g-d*i) + c*(d*h-e*g)
+        bias = 1 << (shift-1)
+        packed = det+int.from_bytes((b"\0"*(width-1)+b"\x80")*216, "little")
+        raw = packed.to_bytes(216*width, "little")
+        result.append([int.from_bytes(raw[j:j+width], "little")-bias for j in range(0, len(raw), width)])
+    return np.array(result, object)*factors
+
+
 def _coefficients(family, points, normal):
     _, _, matrices, slots, weights, offsets, common = _product_table(family)
     p, scale = _integers(points)
     common *= scale**len(matrices)
+    if family in ("hex20", "hex27"):
+        return _brick_coefficients(family, [m @ p for m in matrices]), common
     derivatives = [(m @ p)[:, ids] for m, ids in zip(matrices, slots)]
     if normal is not None:
         n, scale = _integers(normal)
@@ -343,6 +386,26 @@ def tet10_sample_gradients():
     result = deriv.copy()
     result[:4] = rays @ deriv[:4]
     return result
+
+
+def surface_gauss_geometry(family, points):
+    """Evaluate the same interior rule used by the determinant certificate."""
+    if family == "tri6":
+        return tri6_gauss_geometry(points)
+    if family != "quad8":
+        raise ValueError("Expected Tri6 or Quad8")
+    # On [-1,1]^2 each corner contributes (1+a*u)(1+b*v)(a*u+b*v-1)/4.
+    uv = np.array([[(a+b*sqrt(k))/den for a, b in coordinates]
+                   for k, coordinates, den, _ in _rule(family)])[:, 1::2]*2-1
+    u, v = uv.T
+    a, b = reference_nodes(family)[:4].T
+    au, bv = np.outer(u, a), np.outer(v, b)
+    corner = (1+au)*(1+bv)*(au+bv-1)/4
+    edge = np.column_stack(((1-u*u)*(1-v), (1+u)*(1-v*v),
+                            (1-u*u)*(1+v), (1-u)*(1-v*v)))/2
+    local = points-points[:, :1]
+    grad = _samples(family)[0][4:] @ local[:, None]
+    return points[:, :1] + np.hstack((corner, edge)) @ local, np.cross(grad[:, :, 0], grad[:, :, 1])
 
 
 def tri6_gauss_geometry(points):

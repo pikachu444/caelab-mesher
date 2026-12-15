@@ -2,6 +2,19 @@
 
 ## Post-extraction development · MESHER-GEN-05
 
+[PR-C2](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
+adds three original Python modules to the 155-module C1 checkout.
+`reconstruction/quad_recombination.py` implements dual matching and projected
+surface-star updates. `reconstruction/sweep_topology.py` owns labelled paths
+and compatible integer divisions. `adapters/occ_sweep.py` realizes product
+charts against the worker's OCC model. The numerical modules use the existing
+NumPy and SciPy dependencies. The solver path reuses the existing Gmsh and
+CalculiX edge tables and checks section and continuation boundaries on disk.
+The MSH reader and sidecar writer already preserve mixed block identities.
+The tests exercise those implementations unchanged. No upstream template,
+new SDK dependency, native kernel or host application code was added.
+
+
 [PR-C1](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
 adds three locally authored modules. The numerical layer derives quadratic
 shape functions, exact signs and subdivision in `high_order_quality.py`.
@@ -200,6 +213,21 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
 
+**PR-C2 verification, 2026-12-15.** Windows reported
+`403 passed in 147.74s (0:02:27)` across dependency boundaries, forbidden
+markers, high-order quality, the C1 package suite and the new hybrid suite.
+The full runs on implementation commit `522868d92718a165eac4d22aac50f2bb9e3af952`
+ran sequentially and collected 842 cases each. Windows reported
+`835 passed, 7 skipped in 472.74s (0:07:52)`. WSL Ubuntu reported
+`831 passed, 11 skipped in 430.02s (0:07:10)`. Both environments skipped
+six Netgen cases and one recovery archive case. WSL skipped an additional
+four native-kernel cases because its optional build was absent.
+
+See the [regeneration results](general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
+for family counts, weighted fractions and measured transformation drift.
+The C2 include checks are file and numerical read-backs. No native solver
+campaign was run for this change.
+
 **PR-C1 verification, 2026-12-15.** The final full `python -m pytest -q`
 runs collected 793 cases each. Windows reported
 `786 passed, 7 skipped in 603.40s (0:10:03)`. WSL Ubuntu reported
@@ -233,7 +261,7 @@ implementations based on public documentation and papers. The older advanced
 CAD adapter and saved-package identifiers are unchanged. Quality presets are
 project screening policies. Solver behavior and interactive adoption remain downstream.
 
-- Mapped/transfinite structured faces are not available. Quad-Dom/Quad-Only use triangle pairing plus the planar strip completion in `quad_strips`. Quad-Only can still leave triangles on faces that cannot be completed; the per-face diagnostics report them.
+- The older Netgen adapter has no mapped/transfinite structured faces. Its Quad-Dom/Quad-Only modes use triangle pairing plus the planar strip completion in `quad_strips`. Quad-Only can still leave triangles on faces that cannot be completed; the per-face diagnostics report them.
 - Sampled (non-constant) CAD thickness fields are reported as unmapped and are not interpolated.
 - The structured-recipe source kind (`structured_recipe`) returns `unsupported_source`.
 - Admission of hybrid or revolved generated solids is left to `caelab-prep`.

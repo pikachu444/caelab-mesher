@@ -46,10 +46,10 @@ print(result.mesh_path, result.report_path, result.manifest_sha256)
 
 Use a **new directory** for each run. The linear elements can follow planar or curved
 OCC geometry, including circular holes, periodic faces, cones and fillets. Use a
-single free patch, a solid skin or conformal solids. Use `tri` for dimension 2
-and `auto` or `tet` for dimension 3. STEP and IGES import in millimetres. BREP
+single free patch, a solid skin or conformal solids. Use `tri` or `quad-dominant`
+for dimension 2 and `auto`, `tet` or `hex-dominant` for dimension 3. STEP and IGES import in millimetres. BREP
 requires the actual coordinate unit (`mm`, `cm` or `m`). The worker preserves that unit.
-Independent interfaces, dominant families and surface includes return errors.
+Independent interfaces and surface includes return errors.
 
 The maximum target is `h_max_rel` times the intrinsic diameter. On curved CAD the
 diameter uses sampled support points. Curvature and turning caps reduce the
@@ -58,7 +58,7 @@ Collapsed chart endpoints use a finite size floor. For periodic ruled patches
 with a single tip, the worker connects graded rings to one physical vertex.
 The report lists explicitly meshed patches in `support.radial_faces`.
 The worker projects the restored mesh onto the original CAD and checks the normal
-at every triangle centroid. `deviation_over_h` limits sampled chord and facet
+at every facet centroid. `deviation_over_h` limits sampled chord and facet
 deviation. The node residual limit is also capped at 1e-7. Both ratios use the
 entity size cap, which can exceed the local SDK field near a pole. These samples
 do not certify the entire surface. The optional integer `budget` limits the published top-dimensional
@@ -101,19 +101,50 @@ Both orders support either MSH version. Keep `mesh.msh22.meta.json` beside
 physical tag. The package reader restores the rest of the 4.1 reader's
 entity, ownership and group data. The detached manifest covers the companion.
 
-Order 2 shares one node per edge across Line3, Tri6 and Tet10. The worker
+Order 2 shares one node per edge across Line3, Tri6, Quad8, Tet10, Hex20 and Wedge15. The worker
 evaluates curve parameters and projects surface midsides onto trimmed CAD.
 If projection folds a cell, the worker damps the shared displacement and can
 redistribute midsides in the surface chart. It refuses unresolved cells or
 excessive CAD residuals. Inspect `summary.high_order` for backtracking,
 redistribution, remaining damping factors and normalized projection errors.
 The verifier repeats the signed checks on the serialized MSH and on the
-rounded C3D10 include after reversing its node permutation.
+rounded CalculiX include after reversing each element permutation.
 
 The [quadratic certificate](docs/general-mesher-architecture.md#phase-3--general-hybrid-generation-and-curved-release)
 covers local Jacobians over each entire reference cell. Orientation against
 varying CAD normals and CAD distance are sampled. Global overlap and
-continuous CAD error bounds remain open. Mixed-family generation is pending.
+continuous CAD error bounds remain open.
+
+## Generate a mixed mesh (GEN-05, PR-C2)
+
+```console
+caelab-mesher mesh sheet.brep --unit mm -o skin-q --dimension 2 --strategy quad-dominant --order 2
+caelab-mesher mesh solid.step -o swept --strategy hex-dominant --order 2 --msh-version 2.2 --calculix
+caelab-mesher reopen --verify-assets swept
+```
+
+| Request | Order 1 | Order 2 |
+|---|---|---|
+| `quad-dominant` | Quad4 and residual Tri3 | Quad8 and residual Tri6 |
+| `hex-dominant` | Hex8, Wedge6 and fallback Tet4 | Hex20, Wedge15 and fallback Tet10 |
+| Volume include | C3D8, C3D6, C3D4 | C3D20, C3D15, C3D10 |
+
+Both strategies accept ASCII 4.1 and 2.2 with the same sidecar rules.
+Use the same strategy strings in `MeshRequest`. The worker protects CAD
+traces while pairing triangles. It tests cap and wall connectivity, solves
+integer divisions and validates swept columns against the original CAD.
+Each shared face has a single mesh. If an interface cannot conform or a
+sweep fails certification, the worker can release the connected regions
+to tetrahedral fill. Both orders use this pyramid-free policy.
+
+Read `summary.hybrid.region_strategies` and `fallback_reasons` by CAD tag.
+The strategy is a request. A valid all-tetrahedral result has
+`hex_volume_fraction = 0`. The fractions weight elements by integrated volume
+and exterior surface area. Internal material interfaces contribute no exterior
+area. The 90% hex target applies to the certified sweepable benchmark cases.
+Arbitrary polycube decomposition and the full [release matrix](docs/general-mesher-architecture.md#3-benchmark-and-invariance-matrix)
+remain open. The include lists one section per present volume type. See
+`verification.calculix.types` in the report and `type` for a single section.
 
 ## CAD controls and quality screening (GEN-03, PR-A)
 
@@ -147,7 +178,7 @@ for curvature, washer sizing, locks, solver limitations and the phase roadmap.
 
 ## Improve a Tet4 mesh (GEN-04, Phase 2 complete)
 
-Three-dimensional `mesh()` jobs run a bounded Stage 4 pass in the worker's
+Tetrahedral regions in three-dimensional `mesh()` jobs run a bounded Stage 4 pass in the worker's
 unit-diameter frame. Exterior triangles, shared interfaces and CAD locks stay
 fixed. The report records operation counts and raw minimum and nearest-rank
 median SJ and SICN in `certification.optimization.stage4`. A fixed skin can
@@ -215,6 +246,8 @@ The quadratic tests compare seven sets of reference gradients with Gmsh,
 exercise cancellation and subdivisions, and regenerate curved periodic solids
 at three scales. They also check shared midsides, both MSH versions, sidecar
 tampering and the three quadratic CalculiX permutations.
+`tests/test_hybrid_quad_and_sweep.py` regenerates skewed and split products,
+checks mixed interface incidence and exercises the continuation parser.
 
 ## Environment variables
 
@@ -230,7 +263,7 @@ tampering and the three quadratic CalculiX permutations.
 
 | Repository | Owned Scope | Current Status |
 |---|---|---|
-| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 2 complete. GEN-05 PR-C1 adds quadratic simplices and MSH 2.2 packages. |
+| **caelab-mesher** (this repo) | Standalone CAD mesher, report reopening CLI and C++20/OCCT kernels | `PUBLIC`, Apache-2.0. Phase 2 complete. GEN-05 adds quadratic simplices, mixed surface and swept volume generation and MSH 2.2 packages. |
 | `caelab-prep` | Shared CAE core, desktop preprocessor GUI, solver gates, adoption and undo | PR #106 merged. Consumes the public `caelab-mesher` package. |
 | `caelab-workbench` | Project workspace, solver runner, result viewer, expert chat, MDO and Windows bundle | PR #151 merged. |
 | Upstream equivalence reference repo | Original-product equivalence benchmarks and reference records | Stage 3A PR #31 merged. |

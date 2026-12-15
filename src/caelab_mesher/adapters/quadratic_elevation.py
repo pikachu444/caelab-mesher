@@ -1,13 +1,15 @@
-"""Elevate an oriented, restored OCC simplex complex by shared edge ID."""
+"""Elevate an oriented, restored OCC cell complex by shared edge ID."""
 from collections import defaultdict
 
 import numpy as np
 
-from ..reconstruction.high_order_quality import EDGES, element_quality, tri6_gauss_geometry
+from ..reconstruction.high_order_quality import EDGES, element_quality, surface_gauss_geometry
 from ..reconstruction.tet_optimizer import curved_midside_trial
 from .occ_carriers import _project
 
-_FAMILY = (None, "line3", "tri6", "tet10")
+# Linear type -> (quadratic type, family, number of corner nodes).
+ELEVATION = {1: (8, "line3", 2), 2: (9, "tri6", 3), 3: (16, "quad8", 4),
+             4: (11, "tet10", 4), 5: (17, "hex20", 8), 6: (18, "wedge15", 6)}
 
 
 def _face_targets(model, tag, chords):
@@ -25,7 +27,7 @@ def _backtrack(xyz, first, straight, target, groups, h, changed=None):
         xyz[first:] = np.where(alpha[:, None] == 1, target, straight + alpha[:, None]*(target-straight))
         failed = []
         for family, rows, normal in groups:
-            count = 3 if family == "tri6" else 4
+            count = rows.shape[1]-len(EDGES[family])
             if changed is not None:
                 affected = changed[rows[:, count:]-first].any(axis=1)
                 rows = rows[affected]
@@ -97,23 +99,22 @@ def elevate(model, nodes, owners, support, witnesses, dimension, h):
     mid, by_owner, blocks = {}, defaultdict(list), []
     for dim in range(1, dimension+1):
         for _, tag in model.getEntities(dim):
-            ids, conn = sdk.getElementsByType((0, 1, 2, 4)[dim], tag)
-            if not len(ids):
-                continue
-            rows = []
-            for corners in conn.reshape(-1, dim+1).tolist():
-                row = corners.copy()
-                for i, j in EDGES[_FAMILY[dim]]:
-                    edge = tuple(sorted((corners[i], corners[j])))
-                    if edge not in mid:
-                        identifier = mid[edge] = first+len(mid)
-                        by_owner[dim, tag].append(identifier)
-                        owners[identifier] = [dim, tag]
-                    elif owners[mid[edge]][0] == dim and owners[mid[edge]][1] != tag:
-                        raise ValueError("Ambiguous shared edge carrier")
-                    row.append(mid[edge])
-                rows.append(row)
-            blocks.append((dim, tag, ids, np.array(rows)))
+            for kind, ids, conn in zip(*sdk.getElements(dim, tag)):
+                _, family, count = ELEVATION[kind]
+                rows = []
+                for corners in conn.reshape(-1, count).tolist():
+                    row = corners.copy()
+                    for i, j in EDGES[family]:
+                        edge = tuple(sorted((corners[i], corners[j])))
+                        if edge not in mid:
+                            identifier = mid[edge] = first+len(mid)
+                            by_owner[dim, tag].append(identifier)
+                            owners[identifier] = [dim, tag]
+                        elif owners[mid[edge]][0] == dim and owners[mid[edge]][1] != tag:
+                            raise ValueError("Ambiguous shared edge carrier")
+                        row.append(mid[edge])
+                    rows.append(row)
+                blocks.append((dim, tag, kind, ids, np.array(rows)))
 
     xyz = np.empty((first+len(mid), 3))
     xyz[list(nodes)] = list(nodes.values())
@@ -121,7 +122,7 @@ def elevate(model, nodes, owners, support, witnesses, dimension, h):
     straight = xyz[a] + .5*(xyz[b]-xyz[a])
     target = straight.copy()
     groups = []
-    for dim, tag, _, rows in blocks:
+    for dim, tag, kind, _, rows in blocks:
         indices = np.asarray(by_owner[dim, tag], int)-first
         if dim == 1 and witnesses:
             target[rows[:, 2]-first] = witnesses["edges"][tag]["midpoints"]
@@ -130,9 +131,9 @@ def elevate(model, nodes, owners, support, witnesses, dimension, h):
         if dim >= 2:
             normal = None
             if dim == 2:
-                normal = (witnesses["faces"][tag]["normals"] if witnesses else support["normals"][tag])
+                normal = (witnesses["faces"][f"{tag}:{kind}"]["normals"] if witnesses else support["normals"][tag])
                 normal = np.broadcast_to(np.asarray(normal), (len(rows), 3))
-            groups.append((_FAMILY[dim], rows, normal))
+            groups.append((ELEVATION[kind][1], rows, normal))
 
     alpha, steps, rejected = _backtrack(xyz, first, straight, target, groups, h)
     redistributed = 0
@@ -161,22 +162,22 @@ def elevate(model, nodes, owners, support, witnesses, dimension, h):
             sdk.addNodes(dim, tag, ids, xyz[ids].ravel())
             nodes.update(zip(ids, xyz[ids].tolist()))
     if witnesses:
-        for dim, tag, _, rows in blocks:
+        for dim, tag, kind, _, rows in blocks:
             if dim != 2:
                 continue
             # Never ask OCC for a UV derivative at a collapsed endpoint.
-            # All Gauss points are strictly inside their reference triangle.
-            samples, _ = tri6_gauss_geometry(xyz[rows])
+            # All Gauss points are strictly inside their reference patch.
+            samples, _ = surface_gauss_geometry(ELEVATION[kind][1], xyz[rows])
             points, uv = _project(model, tag, samples.reshape(-1, 3))
             if model.isInside(2, tag, uv, True) != len(points):
                 raise ValueError(f"Projected quadratic sample outside CAD trim on face {tag}")
-            face = witnesses["faces"][tag]
+            face = witnesses["faces"][f"{tag}:{kind}"]
             face["gauss_points"] = points.reshape(samples.shape).tolist()
             face["gauss_normals"] = model.getNormal(tag, uv).reshape(samples.shape).tolist()
-    for dim, tag, _, _ in reversed(blocks):
+    for dim, tag in sorted(by_owner, reverse=True):
         sdk.removeElements(dim, tag)
-    for dim, tag, ids, rows in blocks:
-        sdk.addElementsByType(tag, (0, 8, 9, 11)[dim], ids, rows.ravel())
+    for dim, tag, kind, ids, rows in blocks:
+        sdk.addElementsByType(tag, ELEVATION[kind][0], ids, rows.ravel())
     return {"steps": steps, "edges": len(mid), "redistributed": redistributed,
             "factors": {int(i+first): float(alpha[i]) for i in np.flatnonzero(damped)},
             "damped_projections": projected,

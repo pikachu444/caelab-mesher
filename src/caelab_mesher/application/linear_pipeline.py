@@ -3,12 +3,12 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from ..adapters.gmsh_backend import GmshBackend
+from ..adapters.gmsh_backend import GmshBackend, GmshBackendError
 from ..adapters.msh_writer import read_msh_package, write_msh22
 from ..assets import sha256_file
 from ..errors import MesherError
 from ..reports import reopen_report, write_linear_report
-from .linear_verification import read_candidate, verify, write_include
+from .linear_verification import include_types, read_candidate, verify, write_include
 
 
 def generate(source, output, options, unit, checkpoint, event):
@@ -17,16 +17,41 @@ def generate(source, output, options, unit, checkpoint, event):
         package = Path(tmp) / "package"
         package.mkdir()
         checkpoint("cad", 0)
-        raw, captured, digest, msh = GmshBackend().generate_linear(
-            source, tmp, dimension=options["dimension"], sizing=options["sizing"],
-            seed=options["seed"], order=options["order"], controls=options.get("controls"), cancel_event=event)
+        fallback = {}
+        while True:
+            try:
+                raw, captured, digest, msh = GmshBackend().generate_linear(
+                    source, tmp, dimension=options["dimension"], sizing=options["sizing"],
+                    seed=options["seed"], order=options["order"], strategy=options["strategy"],
+                    controls=options.get("controls"), fallback=fallback, cancel_event=event)
+            except GmshBackendError as exc:
+                if exc.code != "sweep_rejected" or options["strategy"] != "hex-dominant":
+                    raise
+                rejected = exc.details["worker_details"]["regions"]
+                if not set(rejected).difference(fallback):
+                    raise
+                fallback.update(dict.fromkeys(rejected, str(exc)))
+                continue
+            mesh = read_candidate(msh, raw, options["order"])
+            count = sum(len(b["ids"]) for b in mesh["blocks"] if b["dimension"] == options["dimension"])
+            if options["budget"] is not None and count > options["budget"]:
+                raise MesherError("resource_limit", "Element budget exceeded", {"elements": count})
+            swept = [tag for tag, method in raw["support"].get("hybrid", {}).get("region_strategies", {}).items()
+                     if method.startswith("swept")]
+            try:
+                summary = verify(mesh, raw["support"], options)
+            except ValueError as exc:
+                if not swept or not set(swept).difference(fallback):
+                    raise
+                fallback.update(dict.fromkeys(swept, f"Sweep read-back certification failed: {exc}"))
+                continue
+            break
         checkpoint("surface", 1)
         if sha256_file(captured) != digest:
             raise MesherError("verification_failed", "Captured input changed")
         shutil.copyfile(captured, package / captured.name)
         path = package / "mesh.msh"
         curved = options["order"] == 2
-        mesh = read_candidate(msh, raw, options["order"])
         if options["msh_version"] == "2.2":
             write_msh22(path, mesh)
             reopened = read_msh_package(path)
@@ -38,13 +63,10 @@ def generate(source, output, options, unit, checkpoint, event):
             if sha256_file(path) != sha256_file(msh):
                 raise ValueError("MSH bytes changed while staging")
         checkpoint("volume" if options["dimension"] == 3 else "surface_only", 2)
-        count = sum(len(b["ids"]) for b in mesh["blocks"] if b["dimension"] == options["dimension"])
-        if options["budget"] is not None and count > options["budget"]:
-            raise MesherError("resource_limit", "Element budget exceeded", {"elements": count})
         checkpoint("quality", 3)
-        summary = verify(mesh, raw["support"], options)
         optimization = raw["optimization"]
-        if options["dimension"] == 3 and optimization["stage4"]["tetrahedra_after"] != count:
+        tetrahedra = summary["counts"].get("tet10" if curved else "tet4", 0)
+        if options["dimension"] == 3 and optimization["stage4"]["tetrahedra_after"] != tetrahedra:
             raise ValueError("Stage 4 count differs from the saved volume mesh")
         checkpoint("quadratic_order" if curved else "linear_order", 4)
         verification = {"msh_version": mesh["format_version"], "round_trip": True}
@@ -53,7 +75,8 @@ def generate(source, output, options, unit, checkpoint, event):
         if options["calculix"]:
             rounded = write_include(package / "mesh.inp", mesh)
             summary["calculix"] = verify(rounded, raw["support"], options)
-            verification["calculix"] = {"type": "C3D10" if curved else "C3D4",
+            types = include_types(mesh)
+            verification["calculix"] = {"types": types, **({"type": types[0]} if len(types) == 1 else {}),
                                          "connectivity_bijection": True, "positive_jacobians": True}
         checkpoint("export", 5)
         diagnostics = [{"code": "quadratic_profile" if curved else "linear_profile", "severity": "info",
@@ -69,12 +92,13 @@ def generate(source, output, options, unit, checkpoint, event):
                                 "message": "See missed_benchmark_targets for failed release percentiles."})
         report = {"stage": "complete", "accepted": True, "source_cad": captured.name,
                   "source_sha256": digest, "length_unit": unit, "options": options,
-                  "strategy": "tet" if options["dimension"] == 3 else "tri",
+                  "strategy": "tet" if options["strategy"] == "auto" else options["strategy"],
                   "summary": summary, "diagnostics": diagnostics,
                   "verification": verification,
                   "certification": {"geometry": "carrier_and_measure_checks",
                                     "order": "quadratic" if curved else "linear",
                                     "orientation": ("centroid_frame_and_projected_gauss_normals" if curved
+                                                    else "every_facet_at_projected_centroid" if "hybrid" in summary
                                                     else "every_triangle_at_projected_centroid"),
                                     "deviation_denominator": "entity_size_cap",
                                     "optimization": optimization,
