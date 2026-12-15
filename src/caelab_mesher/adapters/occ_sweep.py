@@ -1,6 +1,6 @@
 """Worker-only realization of product charts on the original trimmed supports."""
 from collections import defaultdict
-from itertools import chain
+from itertools import chain, combinations
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -9,12 +9,32 @@ from scipy.sparse.linalg import splu
 from ..errors import MesherError
 from ..reconstruction.linear_quality import cell_measures, element_quality, sweep_distortion
 from ..reconstruction.quad_recombination import recombine
-from ..reconstruction.sweep_topology import components, divisions, product_candidates
+from ..reconstruction.sweep_topology import components, joint_assignment, product_candidates
 from .occ_carriers import _project, face_normals
 
 
 def _locks(support):
     return {tuple(pair) for pair in support.get("applied_controls", {}).get("protection", {}).get("locked_entities", ())}
+
+
+def _smooth_edges(model, support):
+    incident = defaultdict(set)
+    for face, trims in support["trims"].items():
+        for edge in map(abs, trims):
+            incident[edge].add(face)
+    for edge, faces in incident.items():
+        if edge in support["collapsed"] or faces.issubset(support["planes"]):
+            continue
+        lower, upper = model.getParametrizationBounds(1, edge)
+        points = model.getValue(1, edge, np.linspace(lower[0], upper[0], 7)[1:-1])
+        normals = {}
+        for face in faces:
+            uv = model.getParametrization(2, face, points)
+            normals[face] = model.getNormal(face, uv).reshape(-1, 3)
+        for first, second in combinations(sorted(faces), 2):
+            alignment = np.sum(normals[first]*normals[second], axis=1)
+            if np.all(np.abs(alignment) >= 1-5e-13):
+                yield edge, first, second
 
 
 def plan_sweeps(model, support, sizing, rejected):
@@ -25,8 +45,10 @@ def plan_sweeps(model, support, sizing, rejected):
     lengths = support["lengths_rel"]
     caps = {tag: support.get("entity_caps_rel", {}).get(f"1:{tag}", sizing["h_max_rel"]) for tag in lengths}
     locked = _locks(support)
+    support["smooth_edges"] = list(_smooth_edges(model, support))
+    selected = {}
     for group in components(support["regions"]):
-        chosen = {}
+        options = {}
         for tag in group:
             shell = support["regions"][tag]
             if str(tag) in rejected:
@@ -37,15 +59,19 @@ def plan_sweeps(model, support, sizing, rejected):
             else:
                 candidates = product_candidates(support, tag)
                 if candidates:
-                    chosen[tag] = candidates[0]
+                    options[tag] = candidates
                 else:
                     reasons[tag] = "Non-product shell or incompatible cap loops and linking paths"
-        if len(chosen) == len(group):
+        if len(options) == len(group):
             try:
-                proposed = divisions(chosen.values(), lengths, caps, {**counts, **fixed})
+                chosen, proposed = joint_assignment(options, lengths, caps, {**counts, **fixed})
             except ValueError as exc:
                 reasons.update(dict.fromkeys(group, str(exc)))
             else:
+                for tag, plan in chosen.items():
+                    selected[tag] = {"rank": options[tag].index(plan), "source": plan.source_faces,
+                                     "target": plan.target_faces, "first_caps": options[tag][0].source_faces+
+                                     options[tag][0].target_faces}
                 plans.update(chosen)
                 counts.update(proposed)
                 continue
@@ -56,7 +82,7 @@ def plan_sweeps(model, support, sizing, rejected):
         if edge not in fixed:
             model.mesh.setTransfiniteCurve(edge, count+1)
     support["hybrid"] = {"region_strategies": methods, "fallback_reasons": reasons,
-                         "edge_divisions": counts}
+                         "edge_divisions": counts, "products": selected}
     return plans
 
 
@@ -224,7 +250,8 @@ class _Charts:
         return grid
 
     def sweep(self, tag, plan):
-        if not plan.sides and (2, plan.target) in self.blocks and (2, plan.source) not in self.blocks:
+        if (not plan.sides and len(plan.source_faces) == 1 and (2, plan.target_faces[0]) in self.blocks
+                and (2, plan.source_faces[0]) not in self.blocks):
             plan = plan.reversed()
         columns = {}
         for wall in plan.walls:
@@ -242,7 +269,7 @@ class _Charts:
             for j in range(layers):
                 rim = [side[:, j] for side in sides]
                 if j in (0, layers-1):
-                    grid = self.grid(plan.source if j == 0 else plan.target, *rim)
+                    grid = self.grid(plan.source_faces[0] if j == 0 else plan.target_faces[0], *rim)
                 else:
                     grid = np.empty((len(d), len(a)), int)
                     grid[0], grid[-1], grid[:, 0], grid[:, -1] = rim
@@ -251,24 +278,10 @@ class _Charts:
                 grids.append(grid)
             columns.update(zip(grids[0].ravel(), np.stack(grids, axis=-1).reshape(-1, layers)))
         else:
-            if (2, plan.source) not in self.blocks:
-                self.recombine(plan.source)
-            source = self.blocks[2, plan.source]
-            boundary = sorted(columns)
-            interior, lift = _lift([r for rows in source.values() for r in rows.tolist()], boundary, self.points)
-            if (2, plan.target) in self.blocks:
-                raise ValueError("Incompatible independent target cap charts")
-            levels = [interior]
-            for j in range(1, layers):
-                values = lift(self.points([columns[i][j] for i in boundary]))
-                owner = (2, plan.target) if j == layers-1 else (3, tag)
-                levels.append(self.add(*owner, values))
-            columns.update(zip(interior, np.array(levels).T))
-            self.orient(plan.target, {k: np.array([[columns[v][-1] for v in row] for row in rows])
-                                      for k, rows in source.items()})
-        groups = {}
+            self.lift_patches(tag, plan, columns, layers)
+        groups = defaultdict(list)
         volume = 0.
-        for kind, rows in self.blocks[2, plan.source].items():
+        for kind, rows in chain.from_iterable(self.blocks[2, face].items() for face in plan.source_faces):
             family = "hex8" if kind == 3 else "wedge6"
             stack = np.array([[columns[v] for v in row] for row in rows]).transpose(2, 0, 1)
             cells = np.concatenate((stack[:-1], stack[1:]), axis=2).reshape(-1, rows.shape[1]*2)
@@ -279,12 +292,62 @@ class _Charts:
             quality = element_quality(family, p)
             sweep_distortion(family, p, quality)
             measure = cell_measures(family, p)
-            groups[5 if kind == 3 else 6] = cells
+            groups[5 if kind == 3 else 6].append(cells)
             volume += measure.sum()
         if abs(volume/self.support["volumes"][tag]-1) > .005:
             raise ValueError(f"Linear swept volume outside CAD budget on region {tag}")
-        self.blocks[3, tag] = groups
+        self.blocks[3, tag] = {kind: np.vstack(parts) for kind, parts in groups.items()}
         self.support["hybrid"]["region_strategies"][tag] = "swept_hex" if 5 in groups else "swept_wedge"
+
+    def lift_patches(self, tag, plan, columns, layers):
+        matches = dict(plan.matches)
+        for lower, upper in plan.matches:
+            bottom, top = self.path((lower,)), self.path((upper,))
+            if len(bottom) != len(top):
+                raise ValueError("Unmatched internal cap divisions")
+            for start, finish in zip(bottom, top):
+                if start not in columns:
+                    values = np.linspace(*self.points([start, finish]), layers)[1:-1]
+                    columns[start] = np.r_[start, self.add(3, tag, values), finish]
+                if columns[start][-1] != finish:
+                    raise ValueError("Inconsistent cap correspondence")
+        cells = []
+        for index, face in enumerate(plan.source_faces):
+            if (2, face) not in self.blocks:
+                sides = plan.patches[index] if plan.patches else ()
+                if sides:
+                    bottom, right, top, left = map(self.path, sides)
+                    self.grid(face, bottom, top[::-1], left[::-1], right)
+                else:
+                    self.recombine(face)
+            cells.extend(row for rows in self.blocks[2, face].values() for row in rows.tolist())
+        boundary = sorted(columns)
+        interior, lift = _lift(cells, boundary, self.points)
+        levels = [interior]
+        for level in range(1, layers-1):
+            values = lift(self.points([columns[node][level] for node in boundary]))
+            levels.append(self.add(3, tag, values))
+        columns.update(zip(interior, np.array(levels, dtype=int).T))
+        targets = defaultdict(lambda: defaultdict(list))
+        for face in plan.source_faces:
+            target = plan.target_faces[0]
+            if matches:
+                rim = {abs(matches[abs(edge)]) for edge in self.support["trims"][face]}
+                target = next(other for other in plan.target_faces
+                              if rim == set(map(abs, self.support["trims"][other])))
+            if (2, target) in self.blocks:
+                raise ValueError("Incompatible independent target cap charts")
+            for kind, rows in self.blocks[2, face].items():
+                targets[target][kind].append(rows)
+        predicted = dict(zip(interior, lift(self.points([columns[node][-1] for node in boundary]))))
+        for target, parts in targets.items():
+            rows = {kind: np.vstack(group) for kind, group in parts.items()}
+            free = sorted({node for block in rows.values() for node in block.ravel() if node in predicted})
+            new = self.add(2, target, np.asarray([predicted[node] for node in free]).reshape(-1, 3))
+            for node, end in zip(free, new):
+                columns[node] = np.append(columns[node], end)
+            self.orient(target, {kind: np.array([[columns[node][-1] for node in row] for row in block])
+                                 for kind, block in rows.items()})
 
     def check_skin(self, face):
         cap = self.support.get("entity_caps_rel", {}).get(f"2:{face}", self.sizing["h_max_rel"])

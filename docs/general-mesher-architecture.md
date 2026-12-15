@@ -947,11 +947,32 @@ changed continuation, reversed prism, split interface quad, conflicting
 sweep divisions and a false sweep claim. Conflicting counts remain enforced
 on the regenerated tetrahedral mesh.
 
-**Still open.** This detector needs a valid cap pair and single-band
-walls in some direction. It can reuse split trims and alternate cap pairs
-but does not merge arbitrary disconnected or multi-patch cap partitions.
-It does not search all products jointly, build a general polycube or
-guarantee a specified fraction for an arbitrary trimmed cap. A sampled CAD check does not enclose all one-sided normal limits at
+**GEN-06 / #16.** In each region consider single faces and maximal
+edge-connected patches with parallel tangent planes. Planes use a normal
+cross-product tolerance of 1e-7; other supports use five interior samples
+per edge with absolute normal dot product at least 1−5e-13. This proposes
+a chart, not a continuous tangency proof. Count trim uses: only multiplicity
+one belongs to the union rim. Require degree two there and a bijective
+wall-path cover, including inner loops. The more partitioned cap supplies
+the mesh. Its original per-face charts use shared edge nodes; the affine
+plus harmonic extension operates on their union. When both caps are split,
+match oriented rim edges and uniquely determined internal edges by their
+mapped endpoints, constraining the paired divisions and using actual target
+traces. Ambiguous partitions are not glued by proximity.
+
+Enumerate at most 256 complete assignments per face-connected component
+by best-first traversal of the Cartesian index lattice. Sum the counts of
+planar cap patches, fully four-sided sources and area-centroid separation
+in diameter units rounded to 1e-8, maximizing in that order; break ties by
+regional rank in tag order. Reject mixed cap/wall roles. Solve the shared
+integer system for each surviving choice until feasible. Check actual
+strips and oriented coverage during realization and read-back. A failed
+realization releases the component rather than retrying geometric charts.
+The [benchmark record](benchmark-matrix-report.md) is not a release claim.
+
+**Still open.** Single-band walls, maximal smooth groups and uniquely
+matched traces do not cover general polycubes, arbitrary partitions or
+unbounded assembly search. A sampled CAD check does not enclose all one-sided normal limits at
 a singular vertex, prove boundary injectivity, bound continuous Hausdorff
 distance or exclude arbitrary inter-cell overlaps. Those release gates,
 the complete benchmark matrix and scaling qualification remain open.

@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import combinations
+from heapq import heappop, heappush
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -19,15 +20,18 @@ class Wall:
 
 @dataclass(frozen=True)
 class Product:
-    source: int
-    target: int
+    source_faces: tuple
+    target_faces: tuple
     walls: tuple
     sides: tuple
+    patches: tuple = ()
+    matches: tuple = ()
+    score: tuple = ()
 
     def reversed(self):
-        return Product(self.target, self.source,
+        return Product(self.target_faces, self.source_faces,
                        tuple(Wall(w.face, w.top, w.bottom, _reverse(w.left), _reverse(w.right))
-                             for w in self.walls), self.sides)
+                             for w in self.walls), (), score=self.score)
 
 
 def components(regions):
@@ -147,6 +151,72 @@ def _wall(face, rim, base, roof, ends, trims):
     return Wall(face, bottom, top, left, right)
 
 
+def _caps(support, faces, rims):
+    adjacent = defaultdict(set)
+    smooth = set(support.get("smooth_edges", ()))
+    incident = defaultdict(list)
+    for face in faces:
+        for edge in rims[face]:
+            incident[edge].append(face)
+    for edge, uses in incident.items():
+        if len(uses) != 2:
+            continue
+        first, second = uses
+        normals = support["normals"]
+        if ((edge, first, second) in smooth or
+                (first in normals and second in normals and
+                 np.linalg.norm(np.cross(normals[first], normals[second])) <= 1e-7)):
+            adjacent[first].add(second)
+            adjacent[second].add(first)
+    groups = [(face,) for face in faces]
+    remaining = set(faces)
+    while remaining:
+        pending = {min(remaining)}
+        cluster = set()
+        while pending:
+            face = pending.pop()
+            cluster.add(face)
+            pending.update(adjacent[face]-cluster)
+        remaining -= cluster
+        if len(cluster) > 1:
+            groups.append(tuple(sorted(cluster)))
+    for group in groups:
+        uses = Counter(abs(edge) for face in group for edge in support["trims"][face])
+        rim = {edge for edge, count in uses.items() if count == 1}
+        degrees = Counter(vertex for edge in rim for vertex in support["edges"][edge])
+        if set(degrees.values()) == {2} and max(uses.values()) <= 2:
+            yield group, rim, {vertex for edge in uses for vertex in support["edges"][edge]}
+
+
+def _correspondence(source, target, walls, rims, ends):
+    if len(target) == 1:
+        return ()
+    if len(source) != len(target):
+        return None
+    mapping, vertices = {}, {}
+    for wall in walls:
+        if len(wall.bottom) != len(wall.top):
+            return None
+        for lower, upper in zip(wall.bottom, wall.top):
+            mapping[abs(lower)] = upper if lower > 0 else -upper
+            for start, finish in zip(_ends((lower,), ends), _ends((upper,), ends)):
+                if vertices.setdefault(start, finish) != finish:
+                    return None
+    internal = set.union(*(rims[face] for face in target))-set(map(abs, mapping.values()))
+    for edge in sorted(set.union(*(rims[face] for face in source))-mapping.keys()):
+        pair = tuple(vertices.get(vertex) for vertex in ends[edge])
+        choices = [sign*other for other in internal for sign in (1, -1)
+                   if tuple(ends[other][::sign]) == pair]
+        if len(choices) != 1:
+            return None
+        mapping[edge] = choices[0]
+        internal.remove(abs(choices[0]))
+    if internal or {frozenset(abs(mapping[edge]) for edge in rims[face]) for face in source} != {
+            frozenset(rims[face]) for face in target}:
+        return None
+    return tuple(sorted(mapping.items()))
+
+
 def product_candidates(support, region):
     """The wall correspondence must cover both caps and pair all linking paths."""
     faces = sorted(map(abs, support["regions"][region]))
@@ -154,17 +224,19 @@ def product_candidates(support, region):
     ends = support["edges"]
     if not rims or set(support["collapsed"]) & set.union(*rims.values()):
         return []
-    vertices = {f: {v for e in rim for v in ends[e]} for f, rim in rims.items()}
     plans = []
-    for source, target in combinations(faces, 2):
-        if (vertices[source] & vertices[target] or
-                support["loop_counts"][source] != support["loop_counts"][target]):
+    for lower, upper in combinations(_caps(support, faces, rims), 2):
+        if lower[2] & upper[2]:
             continue
+        if len(lower[0]) < len(upper[0]):
+            lower, upper = upper, lower
+        source, base, _ = lower
+        target, roof, _ = upper
         walls = []
         for face in faces:
-            if face in (source, target):
+            if face in source+target:
                 continue
-            wall = _wall(face, rims[face], rims[source], rims[target], ends, support["trims"][face])
+            wall = _wall(face, rims[face], base, roof, ends, support["trims"][face])
             if not wall or support["loop_counts"][face] != 1:
                 break
             walls.append(wall)
@@ -173,19 +245,52 @@ def product_candidates(support, region):
                 continue
             caps = Counter(abs(e) for wall in walls for e in wall.bottom+wall.top)
             links = Counter(path for wall in walls for path in (wall.left, wall.right))
-            if (caps != Counter(rims[source] | rims[target]) or set(links.values()) != {2}
+            if (caps != Counter(base | roof) or set(links.values()) != {2}
                     or len({_ends(path, ends)[0] for path in links}) != len(links)
                     or len({_ends(path, ends)[1] for path in links}) != len(links)):
                 continue
-            plans.append(Product(source, target, tuple(walls), four_sides(support, source)))
+            matches = _correspondence(source, target, walls, rims, ends)
+            if matches is None:
+                continue
+            patches = tuple(four_sides(support, face) for face in source)
+            sides = patches[0] if len(source) == 1 else ()
+            planar = sum(face in support["planes"] for face in source+target)
+            centers = [np.average([support["centers"][face] for face in group], axis=0,
+                                  weights=[support["areas"][face] for face in group]) for group in (source, target)]
+            separation = np.linalg.norm(centers[0]-centers[1])/support["diameter"]
+            score = (-planar, -all(patches), -round(separation*1e8))
+            plans.append(Product(source, target, tuple(walls), sides, patches, matches, score))
+    return sorted(plans, key=lambda plan: (plan.score, plan.source_faces, plan.target_faces))
 
-    def rank(plan):
-        a, b = plan.source, plan.target
-        planar = sum(f in support["planes"] for f in (a, b))
-        separation = np.linalg.norm(np.subtract(support["centers"][a], support["centers"][b]))
-        return -planar, -bool(plan.sides), -round(separation/support["diameter"], 8), a, b
 
-    return sorted(plans, key=rank)
+def joint_assignment(options, lengths, caps, prescribed, limit=256):
+    """Best-first traversal of the monotone Cartesian sum of intrinsic ranks."""
+    tags = sorted(options)
+    queue, seen = [], set()
+
+    def enqueue(indices):
+        if indices not in seen:
+            seen.add(indices)
+            scores = [options[tag][index].score for tag, index in zip(tags, indices)]
+            heappush(queue, (tuple(map(sum, zip(*scores))), indices))
+
+    enqueue((0,)*len(tags))
+    reason = "Incompatible shared cap/wall roles"
+    for _ in range(limit):
+        if not queue:
+            raise ValueError(reason)
+        _, indices = heappop(queue)
+        chosen = {tag: options[tag][index] for tag, index in zip(tags, indices)}
+        wall_faces = {wall.face for plan in chosen.values() for wall in plan.walls}
+        if not any(wall_faces.intersection(plan.source_faces+plan.target_faces) for plan in chosen.values()):
+            try:
+                return chosen, divisions(chosen.values(), lengths, caps, prescribed)
+            except ValueError as exc:
+                reason = str(exc)
+        for slot, tag in enumerate(tags):
+            if indices[slot]+1 < len(options[tag]):
+                enqueue(indices[:slot]+(indices[slot]+1,)+indices[slot+1:])
+    raise ValueError(f"Joint sweep search budget exhausted: {reason}")
 
 
 def divisions(plans, lengths, caps, prescribed):
@@ -195,8 +300,9 @@ def divisions(plans, lengths, caps, prescribed):
         first = plan.walls[0].left
         for wall in plan.walls:
             equal.extend(((wall.bottom, wall.top), (first, wall.left), (first, wall.right)))
-        if plan.sides:
-            equal.extend(zip(plan.sides[:2], plan.sides[2:]))
+        for sides in plan.patches:
+            equal.extend(zip(sides[:2], sides[2:]))
+        equal.extend(((lower,), (upper,)) for lower, upper in plan.matches)
     tags = sorted({abs(e) for pair in equal for path in pair for e in path})
     slot = {e: i for i, e in enumerate(tags)}
     n = len(tags)

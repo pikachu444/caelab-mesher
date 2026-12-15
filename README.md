@@ -146,6 +146,32 @@ Arbitrary polycube decomposition and the full [release matrix](docs/general-mesh
 remain open. The include lists one section per present volume type. See
 `verification.calculix.types` in the report and `type` for a single section.
 
+## Multi-patch products and measurements (GEN-06)
+
+Logical caps can span adjacent tangent patches. The saved mesh keeps
+individual face and curve labels. `summary.hybrid.products` records the
+selected source and target tags, zero-based rank and locally preferred caps.
+A bounded component search checks shared roles and solves one integer system
+before installing any edge counts. Certification can still reject a product.
+
+```console
+python tools/benchmark_matrix.py --smoke --output build/smoke
+python tools/benchmark_matrix.py --matrix --output build/matrix
+python tools/benchmark_matrix.py --full --output build/full
+```
+
+Use a fresh output directory. Smoke uses linear interior cases and one
+measurement per resolution. Matrix covers both orders and both strategies
+on interior BREP cases, plus five measurements after each warm-up. Full
+also includes endpoint and held-out vectors, BREP/STEP/IGES attempts,
+both MSH encodings and 54-frame regeneration orbits. This is a large
+offline campaign; per-frame results stream to separate JSONL files.
+Smoke caps each matrix request at 15 seconds instead of 120; timeouts fail.
+Keep the CAD, worker logs, packages, `matrix.json` and `matrix.md` together.
+The [Windows observations](docs/benchmark-matrix-report.md) distinguish
+published output, measured checks and open Section 3 gates.
+
+
 ## CAD controls and quality screening (GEN-03, PR-A)
 
 The optional `MeshRequest.controls` accepts a frozen `MeshControls` or its JSON object.

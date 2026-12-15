@@ -254,6 +254,18 @@ CAD regeneration cases passed with the existing tolerances. See the
 [benchmark record](general-mesher-architecture.md#phase-1--one-pipeline-and-dimensionless-core)
 for raw quality and the remaining percentile shortfalls.
 
+## GEN-06 provenance and verification
+
+Issue #16 extends the existing pure product graph and worker-only CAD
+adapter. No host dependencies, reference assets or new package layers were
+introduced. The independent fixtures use Gmsh OCC primitives, sections,
+sewn Bézier patches and Boolean fragments. The tools-only runner samples
+Win32 Tool Help process ancestry and PSAPI working sets, or Linux procfs.
+See [observations and gaps](benchmark-matrix-report.md). The regression
+suite checks transformed one-sided, matched and annular partitions, shared
+interface choices, seeded generators and fresh-process growth calculations.
+
+
 ## 7. Known limitations
 
 GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent
