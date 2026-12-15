@@ -965,6 +965,33 @@ def _inspect_geometry(request):
 
 
 def generate(request):
+    if request.get("source_kind") == "linear_cad":
+        from .gmsh_linear import generate_linear
+        try:
+            import gmsh
+            gmsh.initialize(readConfigFiles=False, interruptible=False)
+        except Exception as exc:
+            raise WorkerFailure("dependency_error", f"Cannot initialize Gmsh: {exc}") from exc
+        try:
+            gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+            gmsh.option.setNumber("General.NumThreads", 1)
+            gmsh.logger.start()
+            source = Path(request["source"])
+            _import_cad(gmsh, source)
+            preparation, _ = _prepare_interfaces(gmsh, "conformal", source.suffix.lower())
+            result = generate_linear(gmsh, request, preparation)
+            errors = [m for m in gmsh.logger.get() if m.startswith("Error:")]
+            if errors:
+                raise WorkerFailure("geometry_error", "Gmsh logged errors", messages=errors[-5:])
+            return result
+        except WorkerFailure:
+            raise
+        except MemoryError as exc:
+            raise WorkerFailure("resource_error", "Worker memory exhausted") from exc
+        except Exception as exc:
+            raise WorkerFailure("geometry_error", str(exc)) from exc
+        finally:
+            gmsh.finalize()
     if "advanced" in request and request.get("source_kind") not in (None, "cad"):
         raise WorkerFailure("unsupported_criteria", "Advanced CAD controls require a CAD source")
     if request.get("source_kind") != "cad_geometry_inspection" and {"probe_cylinder_material_side", "probe_cylindrical_blends", "probe_conical_blends"} & request.keys():

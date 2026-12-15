@@ -2,6 +2,7 @@
 
     caelab-mesher --version          package, native kernel and SDK versions
     caelab-mesher native             where the native kernel library was found
+    caelab-mesher mesh CAD -o DIR    publish a verified linear mesh
     caelab-mesher reopen PATH...     reopen saved report JSON files or packages
 """
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import sys
 
 from . import __version__
+from .errors import MesherError
 
 
 def _sdk_version(module, attribute="__version__"):
@@ -59,11 +61,73 @@ def _reopen(args):
     return 1 if failures else 0
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise MesherError("invalid_request", message)
+
+
+def _mesh(args):
+    from .pipeline import MeshRequest, Sizing, mesh
+
+    def progress(stage, completed, budget):
+        print(f"{completed}/{budget} {stage}", file=sys.stderr, flush=True)
+
+    sizing = Sizing(args.h_max_rel, args.deviation_over_h, args.gradation, args.h_min_rel)
+    request = MeshRequest(args.source, args.output, dimension=args.dimension, strategy=args.strategy,
+                          interfaces=args.interfaces, sizing=sizing, order=args.order,
+                          msh_version=args.msh_version, calculix=args.calculix, seed=args.seed,
+                          declared_unit=args.unit, budget=args.budget)
+    result = mesh(request, progress=progress)
+    print(json.dumps({"ok": True, **result.to_dict()}, sort_keys=True, allow_nan=False))
+    return 0
+
+
+def _mesh_error(exc):
+    print(json.dumps({"ok": False, "error": exc.to_dict()}, sort_keys=True, allow_nan=False))
+    if exc.code == "cancelled":
+        return 130
+    if exc.code in ("invalid_request", "cad_coordinate_unit", "unsupported_profile"):
+        return 2
+    if exc.code in ("dependency_error", "worker_protocol_error", "worker_error", "timeout",
+                    "resource_error", "resource_limit", "sdk_error"):
+        return 4
+    return 3
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="caelab-mesher", description="caelab-mesher tools")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "mesh":
+        try:
+            return _main(argv, _Parser)
+        except KeyboardInterrupt:
+            return _mesh_error(MesherError("cancelled", "Meshing interrupted"))
+        except MesherError as exc:
+            return _mesh_error(exc)
+    return _main(argv, argparse.ArgumentParser)
+
+
+def _main(argv, parser_type):
+    parser = parser_type(prog="caelab-mesher", description="caelab-mesher tools")
     parser.add_argument("--version", action="store_true", help="print versions and exit")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("native", help="locate the native kernel library").set_defaults(run=_native)
+    generate = sub.add_parser("mesh", help="mesh planar CAD in a fresh directory")
+    generate.add_argument("source")
+    generate.add_argument("-o", "--output", required=True)
+    generate.add_argument("--dimension", type=int, default=3)
+    generate.add_argument("--strategy", default="auto")
+    generate.add_argument("--interfaces", default="conformal")
+    generate.add_argument("--h-max-rel", type=float, default=.04)
+    generate.add_argument("--h-min-rel", type=float)
+    generate.add_argument("--deviation-over-h", type=float, default=.02)
+    generate.add_argument("--gradation", type=float, default=.25)
+    generate.add_argument("--order", type=int, default=1)
+    generate.add_argument("--msh-version", default="4.1")
+    generate.add_argument("--calculix", action="store_true")
+    generate.add_argument("--seed", type=int, default=0)
+    generate.add_argument("--unit")
+    generate.add_argument("--budget", type=int, help="maximum published top-dimensional element count")
+    generate.set_defaults(run=_mesh)
     reopen = sub.add_parser("reopen", help="reopen saved report JSON files or package folders")
     reopen.add_argument("paths", nargs="+")
     reopen.add_argument("--verify-assets", action="store_true",

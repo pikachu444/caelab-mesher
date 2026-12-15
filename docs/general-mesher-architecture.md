@@ -4,7 +4,7 @@
 
 [Audit](#1-audit-and-consolidation-map) · [Six stages](#2-six-stage-architecture) · [Verification matrix](#3-benchmark-and-invariance-matrix) · [Roadmap](#4-implementation-roadmap)
 
-Section 1 records source observations. Sections 2–4 specify a **target** API, algorithms and release gates. No benchmark result or new command is claimed here.
+Section 1 records source observations. Sections 2–4 specify the target API, algorithms and release gates. The [Phase 1 status](#phase-1--one-pipeline-and-dimensionless-core) distinguishes the implemented profile from release qualification.
 
 ## 1. Audit and consolidation map
 
@@ -410,7 +410,7 @@ On failure, backtrack along CAD parameters, redistribute shared midsides, optimi
 
 **Certified complex → immutable package.** Write MSH 4.1 by default. Stage 6 owns the MSH 2.2 writer and a versioned sidecar for entity, multiple group, interface and parameter data the older representation cannot preserve. Reject unrepresentable requests when a lossless reconstruction is unavailable. Reopen both versions with independent readers.
 
-**Reader status at review (2026-12-15).** On this branch `adapters/msh_worker.py` `read_msh` handles ASCII 4.1 and `pyramid_free_stream.py` provides bounded binary 4.1 I/O. ASCII MSH 2.2 reading in `msh_worker.py` is under review in [PR #3](https://github.com/pikachu444/caelab-mesher/pull/3) (`feat/msh22-ascii-support`). Reuse that reader after integration and retain strict validation for both versions.
+**Reader status.** `adapters/msh_worker.py` reads ASCII 4.1 and 2.2. `pyramid_free_stream.py` provides bounded binary 4.1 I/O. The Phase 1 publisher requires 4.1 for entity and node ownership.
 
 For a requested CalculiX include, map ordered connectivity by reference-node coordinates and oriented subentities. Verify bijections, side labels, element family and units with asymmetric test elements. `calculix_blocks.py` `ccx_element_block` formats the supplied order. Reparse rounded output and rerun geometric and quality gates on the actual coordinates. Reject incompatible families. A verified include makes no statement about a complete solver model.
 
@@ -418,7 +418,7 @@ A versioned neutral JSON report records input SHA-256, normalized options, lengt
 
 ### Public Python and CLI contract
 
-Proposed `caelab_mesher.pipeline` is a thin public facade over application orchestration. Add an explicit layer for it in `tests/test_dependency_boundaries.py` before importing application services, with CLI above it. Keep the current order base → reconstruction → adapters → application. No lower layer imports the facade. Geometry engines load in isolated workers only. The existing CLI has `--version`, `native` and `reopen`.
+`caelab_mesher.pipeline` is a thin public facade over application orchestration. The dependency test enforces base → reconstruction → adapters → application → pipeline → CLI. Geometry engines load in isolated generation workers. The CLI retains `--version`, `native` and `reopen` alongside `mesh`. The example below illustrates the eventual order-2 contract. For a runnable linear example see the [README](../README.md#generate-a-linear-mesh-phase-1).
 
 ```python
 from pathlib import Path
@@ -513,6 +513,17 @@ The dependency order is public contract and shared measurements → transactiona
 **Phase 0 (charter) and Phase 1 ownership.** Astra 6.3 (`gpt-6.3-astra`) leads all mathematical and algorithmic kernel design directly under Antigravity architectural review. Subagents may perform bounded read-only scans and test sweeps. The lead interprets the results and owns the design decisions.
 
 ### Phase 1 — One pipeline and dimensionless core
+
+**Implemented for MESHER-GEN-02.** The public facade and CLI publish conformal Tri3 and Tet4 in ASCII MSH 4.1 with optional C3D4 blocks. The linear profile admits planar faces with straight boundary curves. A free sheet is currently limited to one patch. STEP/IGES use the SDK target unit and BREP requires a declaration. Unsupported request combinations fail in preflight. Unsupported geometric supports fail after isolated import.
+
+1. The worker retains the conformal fragment correspondence, oriented incidence and unique patch masses and centers. The maximum distance on a pair of planar triangles occurs at a vertex pair by convexity in each argument. This gives the exact diameter of the piecewise planar support. Point clouds without face information use equal masses. The general sizing core evaluates curvature, angle, clearance, feature and local feature size caps and the finite cone envelope. For these planar jobs the field is constant with no extra caps.
+2. A proper frame comes from two independent support chords with entity-order tie breaking. The worker rounds normalized chart coordinates to at least nine decimal places, allocating at most a quarter of the carrier tolerance to vertex rounding. Synchronizing normalized edges before fitting planes prevents physical CAD size from influencing the SDK chart. The worker meshes that chart and transfers nodes and ordered elements back to the original carriers. Reopening checks node owners, labels, connectivity, trim chains, triangle orientation, region skin incidence, interface signs, carrier residuals and relative CAD measures. The verifier compares each patch Euler characteristic with its CAD loop count and twice the region Euler characteristic with that of its CAD boundary.
+3. `reconstruction/linear_quality.py` reports raw corner SJ and ideal-map SICN. It uses equilateral simplex factors, unit tensor intervals and a square pyramid with unit lateral edges. The apex has four one-sided frames. Affine simplex determinants are constant. For other linear families the floating determinant bounds use the oriented corner extrema or Bernstein coefficients on the wedge or brick. These are numerical checks. Exact interval certification remains open. A supplied forced-chord angle proof applies only to the identified corner SJ. The driver currently uses the unrelaxed 0.025 floor everywhere. It reports the SDK inventory separately in normalized coordinates.
+4. The `caelab-linear-mesh-v1` report is the canonical manifest. Its sorted relative-path asset map binds the copied CAD, MSH and optional include. A detached SHA-256 binds the entire report. Publication follows a successful read-back in a private sibling directory. The optional budget is a maximum output cell count. Cancellation is polled in the worker supervisor and between verification stages.
+
+**Evidence and open gates.** The transport suite crosses six rotations, three scales and three translations for all six families. Two skewed planar CAD parameter sets exercise independent STEP and BREP regeneration at the three scales and five nonidentity rotations with large translations. Tests compare topology, counts and raw nearest-rank quantiles against each fixed baseline. Passing drift does not establish absolute quality. On Gmsh 4.15.2 the two baseline median Tet4 SJ values were approximately 0.381 and 0.425, below 0.45. The report records missed release percentiles. `accepted` refers only to the implemented linear checks.
+
+Remaining Phase 1 work includes certified curved-support bounds, feature and clearance extraction, more general sheet ownership, symmetric Hausdorff and intersection proofs, enumeration-independent tie resolution, the complete five-family benchmark and scaling studies. Phase 2 owns transactional optimization. Phase 3 owns mixed generation, curved certification and lossless 2.2 publication. The full exit criteria below remain in force.
 
 1. Define `pipeline`, `MeshRequest`, `MeshResult` and `mesh`, the CLI mapping, dependency-layer test, capability errors and report version. Wrap existing workers. Keep `native`, `reopen` and archived report compatibility. Start with conformal linear triangles and tetrahedra, MSH 4.1 and explicit units.
 2. Extract the carrier graph, normalization, curvature and clearance bounds, graded field, shared trace constraints and Stage 2 verifier. Centralize signed quality and serialized-coordinate checks. Introduce a neutral incidence reader and record invariant witnesses before changing connectivity.

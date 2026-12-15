@@ -2,7 +2,7 @@
 
 * no GUI toolkit, solver-deck, preprocessor-application or legacy-repository
   imports anywhere in the package;
-* layering: base modules < reconstruction < adapters < application;
+* layering: base modules < reconstruction < adapters < application < pipeline < cli;
 * modules excluded by the provenance audit are absent and never imported;
 * every ``caelab_mesher.*`` module named in source text (worker ``-m``
   commands) exists.
@@ -18,6 +18,7 @@ import pytest
 from conftest import PACKAGE
 
 FORBIDDEN_TOP_LEVEL = {
+    "vtk", "vtkmodules",
     "PySide2", "PySide6", "PyQt4", "PyQt5", "PyQt6", "qtpy", "shiboken2", "shiboken6", "sip",
     "radioss", "caelab_prep", "cae_core", "product_identity", "rea", "REA",
 }
@@ -31,7 +32,7 @@ EXCLUDED_MODULES = {
     "caelab_mesher.application.solver_capabilities",
 }
 LAYER = {"errors": 0, "assets": 0, "reconstruction": 1, "adapters": 2, "application": 3,
-         "reports": 3, "cli": 4, "__main__": 4, "__init__": 0}
+         "reports": 3, "pipeline": 4, "cli": 5, "__main__": 5, "__init__": 0}
 
 
 def modules():
@@ -85,7 +86,7 @@ def test_layering(name, path):
     violations = []
     for target, line in imports(name, path):
         other = layer(target)
-        if other is not None and other > own and not target.startswith(name):
+        if other is not None and other > own:
             violations.append((target, line))
     assert not violations, f"{name} (layer {own}) imports higher layers: {violations}"
 
@@ -124,7 +125,7 @@ def test_import_without_optional_sdks():
 
     code = ("import sys, importlib, pkgutil, caelab_mesher\n"
             "for m in ['caelab_mesher.errors','caelab_mesher.assets','caelab_mesher.cli',"
-            "'caelab_mesher.reports','caelab_mesher.application.pyramid_free',"
+            "'caelab_mesher.reports','caelab_mesher.pipeline','caelab_mesher.application.pyramid_free',"
             "'caelab_mesher.application.mesh_candidates','caelab_mesher.reconstruction.cad_mesh_job']:\n"
             "    importlib.import_module(m)\n"
             "bad=[k for k in sys.modules if k.split('.')[0] in ('gmsh','netgen','OCP','PySide6','PyQt5','PyQt6')]\n"

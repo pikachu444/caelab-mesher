@@ -27,6 +27,47 @@ python tools/build_native.py --occt --occt-prefix ... # also occt_volume, precis
 
 Each wrapper falls back to NumPy when the kernel library is missing. To use a library from somewhere else, set `CAELAB_MESHER_NATIVE_LIBRARY` to its path.
 
+## Generate a linear mesh (Phase 1)
+
+```console
+caelab-mesher mesh domain.step --output run --h-max-rel 0.04 --calculix
+caelab-mesher mesh sheet.brep --unit cm --output skin --dimension 2 --strategy tri
+caelab-mesher reopen --verify-assets run
+```
+
+```python
+from pathlib import Path
+from caelab_mesher.pipeline import MeshRequest, Sizing, mesh
+
+result = mesh(MeshRequest(Path("domain.step"), Path("run-api"),
+                          sizing=Sizing(.04, .02, .25), calculix=True))
+print(result.mesh_path, result.report_path, result.manifest_sha256)
+```
+
+Use a **new directory** for each run. This profile accepts planar faces with straight trims,
+including a single sheet, a solid skin or conformal solids. Use `tri` for dimension 2
+and `auto` or `tet` for dimension 3. STEP and IGES import in millimetres. BREP
+requires the actual coordinate unit (`mm`, `cm` or `m`). The worker preserves that unit.
+Independent interfaces, curved supports, dominant families, order 2, MSH 2.2
+publication and surface includes return errors.
+
+The constant target is `h_max_rel` times the intrinsic support diameter. It satisfies
+any positive gradation bound. `h_min_rel` bounds the field and `deviation_over_h`
+limits the measured carrier residual, capped at 1e-7. Neither sets an edge-length
+guarantee. The optional integer `budget` limits the published top-dimensional
+element count. A progress callback receives `(stage, completed, 6)`. Cancellation
+accepts a predicate or event and raises `pipeline.CancelledError`, a `MesherError`.
+
+Success publishes the captured CAD, ASCII 4.1 `mesh.msh`, optional C3D4 `mesh.inp`,
+canonical `report.json` and detached `manifest.sha256`. The report contains the sorted
+asset hashes. Keep the returned digest separately to identify the original package.
+Acceptance covers the [Phase 1 checks](docs/general-mesher-architecture.md#phase-1--one-pipeline-and-dimensionless-core).
+Review `summary.missed_benchmark_targets` for release percentile failures.
+
+`mesh` prints one JSON object on stdout and progress on stderr. Exit codes are
+0 for publication, 2 for invalid or unsupported requests, 3 for geometry or
+verification failure, 4 for backend or resource failure and 130 for cancellation.
+
 ## Reopen saved reports
 
 ```bash
