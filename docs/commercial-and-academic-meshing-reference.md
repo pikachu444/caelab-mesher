@@ -14,12 +14,24 @@ and saved-asset checks. A stricter profile can block publication.
 
 ## Feature-to-stage mapping
 
-| Workflow | PR-A implemented | Phase 2 queue | Phase 3 queue | Downstream responsibility |
+| Workflow | PR-A implemented | Phase 2 implementation and remaining work | Phase 3 queue | Downstream responsibility |
 |---|---|---|---|---|
 | Geometry cleanup and shared perimeters | Stage 1 validates entity tags and records crease and lock sets. Stage 2 shares and checks ordered traces. | Virtual edge toggle, zone cuts, cleanup and reversible defeaturing with ancestry and clearance checks | Propagate labels through hybrid partitions | Preprocessor picks entities and previews changes |
 | CAD controls and batch scenarios | Stages 1–2 resolve `MeshControls`, size cones, exact edge divisions, curvature and washer fields on planar and OCC charts | Re-resolve changed topology, protected local remeshing | Structured washer rows, quad fronts, hex cores and layer transitions | Preprocessor control tree and saved selections, workbench batch scheduling |
-| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | Stage 4 `reconstruct` and `fix_quality` transactions, projected barrier optimization and flips | Mixed-family generation and curved P2/Q2 Gauss and Bernstein certification | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
-| Interfaces and export | One conformal CAD complex, opposite interface uses, MSH 4.1, optional C3D4 read-back and bound reports | Keep the oriented boundary and every material sector across edits | Prove matching high-order traces and mixed transitions | Hosts resolve application identities and solver-specific sets |
+| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | PR-B1 implements Stage 4 `reconstruct_cavity` and `fix_quality` for Tet4, including flips, insertion, untangling and chart-constrained barrier smoothing | Mixed-family generation and curved P2/Q2 Gauss and Bernstein certification | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
+| Interfaces and export | One conformal CAD complex, opposite interface uses, MSH 4.1, optional C3D4 read-back and bound reports | PR-B1 protects each oriented material skin and shared interface through every transaction | Prove matching high-order traces and mixed transitions | Hosts resolve application identities and solver-specific sets |
+
+[PR-B1 for GEN-04](https://github.com/pikachu444/caelab-mesher/issues/10)
+implements the second part of the [local quality workflow](https://github.com/pikachu444/caelab-mesher/issues/7).
+`fix_quality` uses the selected profile's fail levels and includes every affected
+star in the comparison. `reconstruct_cavity` limits edits to a face-connected
+selection plus a requested number of neighboring rings. It pins the perimeter
+and commits only if the entire selected patch improves. Selection indices and
+mesh locks use zero-based local connectivity. The CAD worker resolves dimension
+and tag pairs separately before fixing its whole skin. The local result reports
+QI before and after, failed IDs, work and operation counts. QI is advisory.
+Admission compares validity, failure count, worst normalized deficit and mean
+energy in that order. See the [Stage 4 record](general-mesher-architecture.md#phase-2--one-optimizer-and-retirement-of-special-routes).
 
 The numerical layer accepts all six **linear** families for analysis. Generation
 remains limited to triangles and tetrahedra. All controls describe the current

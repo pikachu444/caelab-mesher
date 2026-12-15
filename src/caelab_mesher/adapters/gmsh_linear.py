@@ -7,7 +7,9 @@ from scipy.spatial.transform import Rotation
 
 from ..errors import MesherError
 from ..reconstruction.dimensionless_core import normalization, sizing_envelope
+from ..reconstruction.mesh_complex import TetComplex
 from ..reconstruction.mesh_controls import MeshControls
+from ..reconstruction.tet_optimizer import optimize_complex
 from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
 from .linear_controls import apply_seeds, resolve_controls
@@ -227,6 +229,65 @@ def _canonical_coefficients(path):
     path.write_text("\n".join(lines)+"\n", encoding="ascii")
 
 
+def _stage4(model, controls):
+    """Optimize in the intrinsic chart. Only volume blocks and free nodes can change."""
+    sdk = model.mesh
+    ids, coordinates, _ = sdk.getNodes()
+    order = np.argsort(ids)
+    tags = ids[order]
+    xyz = coordinates.reshape(-1, 3)[order]
+
+    def local(nodes):
+        indices = np.searchsorted(tags, nodes)
+        if np.any(indices >= len(tags)) or not np.array_equal(tags[indices], nodes):
+            raise ValueError("Missing normalized mesh node")
+        return indices
+
+    blocks, regions, element_tags = [], [], []
+    for _, tag in sorted(model.getEntities(3)):
+        types, groups, connectivity = sdk.getElements(3, tag)
+        if list(types) != [4] or not len(groups[0]):
+            raise ValueError("Expected normalized Tet4 coverage")
+        blocks.append(local(connectivity[0]).reshape(-1, 4))
+        regions.append(np.full(len(groups[0]), tag, dtype=np.int64))
+        element_tags.extend(groups[0].tolist())
+    skin = local(sdk.getElementsByType(2)[1]).reshape(-1, 3)
+    locks = set()
+    if controls and controls.protection:
+        for dim, tag in controls.protection.locked_entities:
+            locks.update(local(sdk.getNodes(dim, tag, includeBoundary=True)[0]).tolist())
+    mesh = TetComplex(xyz, np.vstack(blocks), np.concatenate(regions),
+                      locked_faces=skin, locked_vertices=locks)
+    result = optimize_complex(mesh, max_work=192, targets=(.45, .65), preserve_volume_ranks=True)
+    changed = np.flatnonzero(np.any(mesh.points != xyz, axis=1))
+    if set(changed) & mesh.locked_vertices:
+        raise ValueError("Stage 4 moved a fixed CAD node")
+    for i in changed:
+        sdk.setNode(int(tags[i]), mesh.points[i], [])
+    if result.flips_2_3 + result.flips_3_2 + result.flips_4_4 + result.ring_flips:
+        # Retain the lower-dimensional element tags. Allocate any extra
+        # tetrahedra above the entire SDK inventory before clearing volumes.
+        extra = len(mesh.tetrahedra)-len(element_tags)
+        if extra > 0:
+            first = int(sdk.getMaxElementTag())+1
+            element_tags.extend(range(first, first+extra))
+        for _, tag in sorted(model.getEntities(3)):
+            sdk.removeElements(3, tag)
+        offset = 0
+        for _, tag in sorted(model.getEntities(3)):
+            cells = mesh.tetrahedra[mesh.region_ids == tag]
+            sdk.addElementsByType(tag, 4, element_tags[offset:offset+len(cells)], tags[cells].ravel())
+            offset += len(cells)
+    stats = {k: v for k, v in result.to_dict().items() if not k.endswith("_evaluation")}
+    for phase, evaluation in (("before", result.before_evaluation), ("after", result.after_evaluation)):
+        stats[f"tetrahedra_{phase}"] = evaluation["element_count"]
+        for metric in ("sj", "sicn"):
+            values = evaluation["metrics"][metric]
+            stats[f"raw_{metric}_min_{phase}"] = values["min"]
+            stats[f"raw_{metric}_median_{phase}"] = values["nearest_rank_median"]
+    return stats
+
+
 def generate_linear(gmsh, request, preparation):
     model = gmsh.model
     source = model.getCurrent()
@@ -257,6 +318,8 @@ def generate_linear(gmsh, request, preparation):
         # Revisit the volume cavities with the same fixed-boundary optimizer.
         optimization["volume_iterations"] = 3
         model.mesh.optimize("", niter=optimization["volume_iterations"])
+    if dimension == 3:
+        optimization["stage4"] = _stage4(model, controls)
     quality = inspect_mesh_quality(gmsh)
     if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
         raise ValueError("Nonpositive SDK quality on normalized mesh")

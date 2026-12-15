@@ -150,6 +150,7 @@ def test_sheet_and_atomic_cancellation(tmp_path):
     assert not r.output.exists()
     result = mesh(r)
     report = json.loads(result.report_path.read_text())
+    assert "stage4" not in report["certification"]["optimization"]
     assert report["length_unit"] == "cm" and set(result.summary["counts"]) == {"tri3"}
     assert report["support"]["diameter"] == pytest.approx((20**2+10**2+6**2)**.5)
 
@@ -255,6 +256,16 @@ def test_curved_solids(tmp_path, shape):
     report = json.loads(result.report_path.read_text())
     summary = result.summary
     assert summary["counts"]["tet4"] > 0
+    stage = report["certification"]["optimization"]["stage4"]
+    q, = summary["quality"]["tet4"].values()
+    assert stage["tetrahedra_after"] == q["count"]
+    assert 0 < stage["work_units"] <= 192
+    assert stage["smoothed_nodes"] > 0
+    for metric in ("sj", "sicn"):
+        assert stage[f"raw_{metric}_min_after"] == pytest.approx(q[metric]["minimum"], abs=1e-9)
+        assert stage[f"raw_{metric}_median_after"] == pytest.approx(q[metric]["quantiles"][2], abs=1e-9)
+    assert stage["raw_sj_min_after"] >= stage["raw_sj_min_before"]-1e-10
+    assert stage["raw_sj_median_after"] > stage["raw_sj_median_before"]
     assert tuple(summary["topology"]["euler"]["regions"].values()) == (0 if shape == "extrusion" else 1,)
     assert summary["max_carrier_residual_over_h"] <= 1e-7
     assert 0 < summary["max_sampled_deviation_over_h"] <= r.sizing.deviation_over_h
@@ -287,6 +298,12 @@ def test_periodic_fans_share_one_interface_mesh(tmp_path):
     support = report["support"]
     assert result.summary["topology"]["interfaces"] == 1
     assert len(result.summary["quality"]["tet4"]) == 2
+    stage = report["certification"]["optimization"]["stage4"]
+    assert stage["tetrahedra_after"] == result.summary["counts"]["tet4"]
+    assert stage["raw_sj_median_after"] > stage["raw_sj_median_before"]
+    assert stage["smoothed_nodes"] > 0
+    assert stage["raw_sj_min_after"] == pytest.approx(
+        min(q["sj"]["minimum"] for q in result.summary["quality"]["tet4"].values()), abs=1e-9)
     assert len(support["collapsed"]) == 2
     assert len(support["radial_faces"]) == len(result.summary["quality"]["tri3"]) == 3
     assert len(support["planes"]) == 1

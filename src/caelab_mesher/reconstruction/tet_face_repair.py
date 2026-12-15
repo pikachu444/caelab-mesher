@@ -5,7 +5,8 @@ from time import monotonic
 import numpy as np
 
 from .meshing_process import check_cancelled, current_cancellation
-from .tet_topology_repair import (
+from .mesh_complex import (
+    TetComplex,
     _FACES, _complex, _connectivity, _oriented_boundary, _quality_and_volume,
 )
 
@@ -45,24 +46,13 @@ def repair_two_to_three(points, tetrahedra, triangles, *, minimum_sj=.025,
     tets = _connectivity(tetrahedra, 4, len(xyz), 'tetrahedral')
     skin = _connectivity(triangles, 3, len(xyz), 'triangular skin')
     quality, volume = _quality_and_volume(xyz, tets)
-    _complex(tets, skin)
+    mesh = TetComplex(xyz, tets, boundary_faces=skin)
     check_cancelled(cancel)
     floors = np.array((minimum_sj, minimum_sicn))
     bad = np.flatnonzero(np.any(quality < floors, axis=1))
     bad = bad[np.argsort((quality[bad]/floors).min(axis=1), kind='stable')]
     selected_seeds = bad[:4*max_flips]
     deadline = started+time_budget_seconds
-    node_order = np.argsort(tets.ravel(), kind='stable')
-    offsets = np.r_[0, np.cumsum(np.bincount(tets.ravel(), minlength=len(xyz)))]
-    incidence = node_order//4
-
-    def owners(nodes):
-        found = None
-        for node in nodes:
-            rows = incidence[offsets[node]:offsets[node+1]]
-            found = rows if found is None else np.intersect1d(found, rows, assume_unique=True)
-        return found
-
     report = dict(method='interior face flip (2-to-3)', below_before=len(bad),
                   maximum_flips=int(max_flips), faces_checked=0,
                   minimum_quality_before=quality.min(axis=0).tolist(),
@@ -82,26 +72,11 @@ def repair_two_to_three(points, tetrahedra, triangles, *, minimum_sj=.025,
             if key in visited:
                 continue
             visited.add(key)
-            adjacent = owners(key)
-            if len(adjacent) != 2:
-                reject('not_two_owners')
+            proposal = mesh.propose_flip_2_to_3(key)
+            if proposal is None:
+                reject('not_two_owners' if len(mesh.face_incidence[key]) != 2 else 'invalid_replacement')
                 continue
-            a, b, c = key
-            d, e = [int(next(n for n in tets[index] if n not in key)) for index in adjacent]
-            if len(owners((d, e))):
-                reject('replacement_edge_already_exists')
-                continue
-            proposed = np.array(((d, e, a, b), (d, e, b, c), (d, e, c, a)), dtype=np.int64)
-            p = xyz[proposed]
-            determinants = np.linalg.det(p[:, 1:]-p[:, :1])
-            if not np.isfinite(determinants).all() or np.any(determinants == 0):
-                reject('degenerate_replacement')
-                continue
-            negative = determinants < 0
-            proposed[negative, 1], proposed[negative, 2] = proposed[negative, 2].copy(), proposed[negative, 1].copy()
-            if _oriented_boundary(tets[adjacent]) != _oriented_boundary(proposed):
-                reject('changed_oriented_cavity_boundary')
-                continue
+            adjacent, proposed = list(proposal.remove_cells), proposal.add_cells
             try:
                 new_quality, new_volume = _quality_and_volume(xyz, proposed)
             except ValueError:
@@ -116,12 +91,18 @@ def repair_two_to_three(points, tetrahedra, triangles, *, minimum_sj=.025,
             if np.any(new_quality < floors):
                 reject('replacement_below_quality_floor')
                 continue
-            proposals.append((float((new_quality/floors).min()), adjacent, proposed, new_quality, new_volume))
+            proposals.append((float((new_quality/floors).min()), key, adjacent, new_quality, new_volume))
     used, accepted = set(), []
-    for _, adjacent, proposed, new_quality, new_volume in sorted(proposals, key=lambda p:p[0], reverse=True):
+    for _, key, adjacent, new_quality, new_volume in sorted(proposals, key=lambda p: (-p[0], p[1])):
         check_cancelled(cancel)
         if set(map(int, adjacent)) & used:
             continue
+        proposal = mesh.propose_flip_2_to_3(key)
+        if proposal is None:
+            reject('replacement_edge_already_exists')
+            continue
+        proposal.apply(mesh, cancel=cancel)
+        proposed = proposal.add_cells
         accepted.append((adjacent, proposed, dict(
             old_tetrahedra=tets[adjacent].tolist(), new_tetrahedra=proposed.tolist(),
             minimum_quality_before=quality[adjacent].min(axis=0).tolist(),
