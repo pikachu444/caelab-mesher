@@ -108,6 +108,40 @@ better), failing IDs and per-entity results. Presets warn by default. A custom
 quality gates always apply. See the [control schema, metric definitions and sources](docs/commercial-and-academic-meshing-reference.md)
 for curvature, washer sizing, locks, solver limitations and the phase roadmap.
 
+## Improve a Tet4 mesh (GEN-04, PR-B1)
+
+Three-dimensional `mesh()` jobs run a bounded Stage 4 pass in the worker's
+unit-diameter frame. Exterior triangles, shared interfaces and CAD locks stay
+fixed. The report records operation counts and raw minimum and nearest-rank
+median SJ and SICN in `certification.optimization.stage4`. A fixed skin can
+prevent further improvement. Check the published quality and missed targets.
+
+For local work, supply finite points, zero-based oriented Tet4 connectivity
+and one integer material label per cell. The two operations below update the
+complex in place. Each selection uses the **current zero-based row indices**.
+A committed edit can compact the rows. QI summaries number each snapshot from 1.
+
+```python
+from caelab_mesher.reconstruction.mesh_complex import TetComplex
+from caelab_mesher.reconstruction.tet_optimizer import fix_quality, reconstruct_cavity
+
+domain = TetComplex(points, tetrahedra, region_ids)
+result = fix_quality(domain, criteria="general_linear", max_work=128)
+failing = result.after_evaluation["failing_element_ids"]
+if failing:
+    patch = reconstruct_cavity(domain, [failing[0] - 1], rings=1)
+    print(patch.to_dict())
+```
+
+`fix_quality` starts at failing cells and includes all neighbors affected by
+a move. `reconstruct_cavity` expands by face adjacency within a material and
+pins the selected shell. Both accept additional node indices or edge and face
+tuples in `locked_entities`. Pass a physical `h_ref` for size-based criteria.
+Use `allow_tangled=True` on construction only for a consistently oriented
+complex with misplaced vertices. Check the reported determinant after repair.
+An infeasible solve can leave defects. A cancellation predicate or event raises
+`InterruptedError` and leaves the input revision intact.
+
 ## Reopen saved reports
 
 ```bash

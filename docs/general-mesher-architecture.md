@@ -545,8 +545,35 @@ The private OCC copy bypasses coefficient rewriting whenever it contains a colla
 | Off | On | default | 0.4194 / 0.2102 / 432 | 0.3918 / 0.1491 / 303 |
 | On | On | default | 0.4140 / 0.1954 / 419 | 0.3668 / 0.1496 / 313 |
 | On | Off | 0.5 | 0.3878 / 0.2127 / 256 | 0.4251 / 0.1635 / 183 |
+| On + PR-B1 Stage 4 | Off | 0.5 | 0.3906 / 0.2159 / 256 | 0.4270 / 0.1670 / 183 |
 
 The selected threshold of 0.5 improves both minima and preserves or improves both medians over the prior configuration. Netgen increases counts substantially and reduces the STEP median. Both selected medians remain below the 0.45 release target.
+
+**PR-B1 before and after Stage 4.** Windows, Gmsh 4.15.2, single thread,
+seed 17, SDK threshold 0.5, Netgen off. Use `test_regeneration` at relative
+size 0.17 and `test_curved_solids` and `test_periodic_fans_share_one_interface_mesh`
+at 0.12. Each pair compares the same normalized mesh immediately before and
+after optimization. The median is the lower nearest rank. Values below are
+rounded to ten decimal places from `certification.optimization.stage4`.
+The last row pools both material blocks for this comparison. Verification
+still checks each block separately.
+
+| CAD case | Tet4 before → after | SJ min before → after | SJ median before → after | SICN min before → after | SICN median before → after | Work |
+|---|---:|---:|---:|---:|---:|---:|
+| BREP shear 0.19 | 256 → 256 | 0.2127071561 → 0.2158603358 | 0.3877561227 → 0.3905799048 | 0.5200984965 → 0.5200984965 | 0.7999434826 → 0.8001887625 | 192 |
+| STEP shear 0.63 | 183 → 183 | 0.1635242297 → 0.1669987620 | 0.4250731059 → 0.4269782067 | 0.5320143972 → 0.5364828188 | 0.8312236788 → 0.8354591787 | 192 |
+| Through-hole extrusion | 18380 → 18380 | 0.1054691072 → 0.1249280235 | 0.4110376401 → 0.4118810374 | 0.2441218967 → 0.3219218684 | 0.8223753772 → 0.8228086223 | 192 |
+| Fillet (STEP) | 12668 → 12668 | 0.1045301732 → 0.1062492323 | 0.4041611591 → 0.4059542564 | 0.3975818161 → 0.3975818161 | 0.8190540228 → 0.8203858477 | 192 |
+| Cone | 16231 → 16231 | 0.0561011235 → 0.0561011235 | 0.3830575507 → 0.3841477723 | 0.2045298313 → 0.2045298313 | 0.7916508505 → 0.7923774507 | 192 |
+| Sphere | 28737 → 28737 | 0.0520390655 → 0.0706619992 | 0.3147949738 → 0.3153572857 | 0.3020313520 → 0.3020313520 | 0.7364250792 → 0.7366338908 | 192 |
+| Two cones, shared interface | 32294 → 32296 | 0.0368035503 → 0.0368035503 | 0.3798766196 → 0.3805012998 | 0.0690101019 → 0.0690101019 | 0.7900713488 → 0.7905019392 | 192 |
+
+All six single-region medians rose but remain below 0.45. The cone's minimum
+changed by less than $2\times10^{-11}$. The largest gains in the minimum
+were on the through-hole extrusion and sphere. The two-region run retained
+one interface and added two tetrahedra. All seven saved meshes retained the
+original surface connectivity and skin coordinates. Rechecking the saved
+coordinates reproduced each reported SJ and SICN statistic within $10^{-9}$. These runs do not establish release qualification.
 
 Remaining Phase 1 work includes certified curved-support bounds, feature and clearance extraction, more general sheet ownership, symmetric Hausdorff and intersection proofs, enumeration-independent tie resolution, the complete five-family benchmark and scaling studies. Phase 2 owns transactional optimization. Phase 3 owns mixed generation, curved certification and lossless 2.2 publication. The full exit criteria below remain in force.
 
@@ -555,6 +582,58 @@ Remaining Phase 1 work includes certified curved-support bounds, feature and cle
 3. Implement all five generators and the transformation harness. Compare CLI and API reports, import isolation, negative controls, hashes, native/array metric parity and scaling. **Exit** when supported linear profiles meet Section 3 across every family, and unsupported combinations produce typed failures. No new shape routes while migration is in progress.
 
 ### Phase 2 — One optimizer and retirement of special routes
+
+**[GEN-04 PR-B1](https://github.com/pikachu444/caelab-mesher/issues/10) implemented.**
+This follows [PR-A](https://github.com/pikachu444/caelab-mesher/pull/9) and
+delivers the Tet4 engine primitives for [GEN-03 Part 2](https://github.com/pikachu444/caelab-mesher/issues/7).
+
+- `mesh_complex.TetComplex` stores compact rows, signed face uses, outward chains
+  by material, vertex stars and edge owners. A material link must be a connected
+  disk or sphere. Several regions may meet on an edge. Disconnected solids are
+  allowed. A proposal carries its revision. Commit validates the labelled chain,
+  exterior incidence, locks, determinants and signed fixed-skin volumes, then
+  updates the affected indices. Cancellation discards the trial. The older
+  3→2, 2→3, degree 4–7 ring and star-fill entry points retain their own quality
+  floors, budgets and return formats and use these same operators.
+- `tet_optimizer` uses the signed linear evaluator. For $G=A^TA$,
+  $B=\|\operatorname{cof}A\|_F^2=((\operatorname{tr}G)^2-\operatorname{tr}(G^2))/2$.
+  Thus $\nabla B/2=\|A\|_F^2 A-AA^TA$. Differentiate the determinant by
+  cofactors even at a singular map. For positive determinants, subtract the
+  log derivatives of each corner's three edge lengths from the log determinant
+  derivative to obtain the log SJ derivative. The barrier uses the corrected
+  $d=\sqrt{2}\det J/h^3$. The report keeps $\det J/h^3$. The tests perturb
+  all shared coordinates independently. Local solves freeze a median edge
+  length or the specified scale, use Armijo backtracking and reduce the
+  continuation target or barrier weight. A regular curve or surface callback
+  supplies a parameter seed, trim, map and Jacobian. The optional second
+  derivatives enter a safeguarded closest-point solve. Ambiguity freezes
+  the move. Global closest-point and continuous CAD bounds remain open.
+- The scheduler colors overlapping star footprints by deficit and stable IDs.
+  Up to three rounds score flips and relocation on the complete affected patch.
+  A unit covers one face, one closed link through degree seven, one insertion
+  attempt or one bounded star solve. Insertion is optional and capped at four
+  per call. The local APIs use profile fail levels. A count tie compares the
+  largest excess past failure divided by the warn-to-fail interval, then
+  the mean shape, corner and volume energy with the barrier weight taken to
+  zero. The fixed-boundary CAD path instead targets SJ 0.45 and SICN 0.65,
+  protects the input SICN minimum and SJ median, and disallows a decrease in
+  the local SJ minimum beyond roundoff. Its 192-unit budget excludes insertion.
+  The adapter resolves explicit CAD locks and replaces only volume elements
+  and free interior coordinates before restoring physical units.
+- A preliminary controlled periodic regeneration moved the 1% determinant
+  rank by 6.69% between frames despite a seed difference of 0.08%. To preserve
+  grading on every material, the CAD path reserves a quarter of the 2% drift
+  budget for each optimization. It tracks integer counts bracketing the
+  original 1%, 5% and 50% determinant ranks at ±0.5%, updating the rank
+  when a cell count changes. An edit outside that interval is rejected.
+  On the final Windows controlled-periodic orbit the largest relative drift
+  fell to 0.043% at the 1% rank and 0.390% across all three determinant ranks.
+  The largest absolute SJ and SICN quantile drifts were 0.000943 and 0.000509
+  respectively (rounded up). The limits in Section 3 are unchanged.
+
+PR-B2 still owns the other five repair passes, seed scheduling and template
+quarantine. Global intersection certification and general constrained
+remeshing remain open. The full Phase 2 exit plan follows.
 
 1. Promote the reusable incidence checks from `tet_topology_repair.py` into a revisioned complex. Port face, degree-three and ring flips, then insertion and general cavity remeshing. Test inverse operations, rollback under cancellation, conflicting stars, protected interfaces and disconnected domains.
 2. Move batch, joint, paired and tolerance proposals onto that complex. Add constrained untangling, barrier relocation, certified CAD projection and deterministic conflict scheduling. Route boundary infeasibility to Stage 1 or 2. Compare old and new decisions on frozen inputs and document legitimate differences, including formerly silent skips.

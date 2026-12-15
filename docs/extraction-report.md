@@ -1,5 +1,15 @@
 # CONS-02 extraction report
 
+## Post-extraction development · MESHER-GEN-04
+
+[PR-B1](general-mesher-architecture.md#phase-2--one-optimizer-and-retirement-of-special-routes)
+adds two numerical modules. `mesh_complex.py` promotes local incidence, ring and
+shell helpers and owns transactions for four compatible entry points.
+`tet_optimizer.py` implements Stage 4 from the project equations and reuses
+the signed linear evaluator and GEN-03 criteria. Gmsh translation stays in
+the existing isolated adapter. No reference implementation, SDK dependency
+in the numerical layer, new native library or persisted schema was introduced.
+
 ## Post-extraction development · MESHER-GEN-02
 
 The Phase 1 linear profile adds a public Python and CLI entry point, an isolated
@@ -138,10 +148,20 @@ The tests are new; no oracle fixture or oracle test was used.
 | `test_native_kernels.py` | Native results agree with NumPy (finite-difference gradient for `tet_penalty`). |
 | `test_reports.py` | Every seed label reopens, tampering is detected, tar streaming works, persisted identifiers are unchanged. |
 | `test_mesh_controls.py`, `test_quality_criteria.py` | GEN-03 immutable controls and profiles, signed six-family diagnostics, variable-curvature SDK sizing, automatic and fixed washer counts, measured annulus refinement and invalid constraints. |
+| `test_mesh_complex.py`, `test_tet_optimizer.py` | Labelled Tet4 incidence, atomic edits, legacy callers, analytic gradients, chart constraints, invariance and local optimization. |
 | `test_general_pipeline.py`, `test_invariance_laws.py` | API and CLI publication, optional strict screening, asset reopening, transport and independent transformed CAD regeneration, including controlled traces. |
 | `test_integration_gmsh.py` | STEP → pyramid-free package → reopen → CalculiX export; Gmsh surface → closed-surface loader. |
 | `test_integration_netgen.py` | Box STEP through the isolated Netgen worker: Tri-Only, Quad-Dom, Quad-Only (2D) and Tet (3D), with exact area and volume. |
 | `test_recovery_archives.py` | Reopens every JSON in `CAELAB_MESHER_RECOVERY_DIR/*.tar` (`CAELAB_MESHER_RECOVERY_VERIFY=1` re-hashes the bound files). |
+
+**PR-B1 verification, 2026-12-15.** Both full `python -m pytest -q` runs
+collected 690 cases, including 38 new kernel tests. Windows passed 683 and
+skipped 7. WSL Ubuntu passed 679 and skipped 11. Both environments lacked
+Netgen and recovery archives. WSL also lacked the optional native kernel
+build. Neither run had a failure. The dependency and marker checks and all
+CAD regeneration cases passed with the existing tolerances. See the
+[benchmark record](general-mesher-architecture.md#phase-1--one-pipeline-and-dimensionless-core)
+for raw quality and the remaining percentile shortfalls.
 
 ## 7. Known limitations
 

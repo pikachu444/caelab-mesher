@@ -31,6 +31,9 @@ def generate(source, output, options, unit, checkpoint, event):
             raise MesherError("resource_limit", "Element budget exceeded", {"elements": count})
         checkpoint("quality", 3)
         summary = verify(mesh, raw["support"], options)
+        optimization = raw["optimization"]
+        if options["dimension"] == 3 and optimization["stage4"]["tetrahedra_after"] != count:
+            raise ValueError("Stage 4 count differs from the saved volume mesh")
         checkpoint("linear_order", 4)
         if options["calculix"]:
             rounded = write_include(package / "mesh.inp", mesh)
@@ -51,7 +54,7 @@ def generate(source, output, options, unit, checkpoint, event):
                   "certification": {"geometry": "carrier_and_measure_checks", "order": "linear",
                                     "orientation": "every_triangle_at_projected_centroid",
                                     "deviation_denominator": "entity_size_cap",
-                                    "optimization": raw["optimization"],
+                                    "optimization": optimization,
                                     "cad_angle_limits": summary["cad_angle_limits"]},
                   "assets": {p.name: sha256_file(p) for p in package.iterdir()},
                   **{k: raw[k] for k in ("backend", "support", "preparation", "sdk_quality")}}

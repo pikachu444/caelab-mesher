@@ -38,3 +38,10 @@
 - 지정한 분할 수는 저장한 MSH의 공유 모서리에서 확인한다. 품질 프로필의 경고 모드에서도 기존 기하·위상·부호 검증을 생략하지 않는다.
 - 전역 곡률 제어는 SDK 곡률 크기장에도 반영한다. 와셔 자동 분할 수는 인접 면·영역의 크기 상한을 모서리에 반영한 뒤 회전각과 현 오차 한도로 정한다. 명시한 분할 수는 그대로 검증한다.
 - `tests/test_mesh_controls.py`와 `tests/test_quality_criteria.py`에서 제어·품질 기준을 검사하고 공개 API와 좌표 변환 시험을 함께 실행한다.
+
+## MESHER-GEN-04 Track 1 / PR-B1
+
+- Tet4 위상 변경은 `reconstruction/mesh_complex.py`의 `TetComplex` 트랜잭션으로 적용한다. 영역별 방향 경계, 공유면, 보호 개체, 이동점의 전체 스타와 양의 행렬식을 검사한다. 취소하거나 거부하면 기존 리비전을 유지한다.
+- `reconstruction/tet_optimizer.py`에서만 국소 개선 순서와 채택 기준을 관리한다. `fix_quality`와 `reconstruct_cavity`의 선택은 현재 배열의 0 기반 행 번호다. 품질 요약의 1 기반 ID와 구별한다.
+- 3차원 CAD 작업에서는 원래 좌표로 복원하기 전에 정규화된 체적 내부만 개선한다. CAD 표면과 영역 간 공유면을 고정하고 보고서의 `certification.optimization.stage4`를 저장 메시와 대조한다.
+- `tests/test_mesh_complex.py`, `tests/test_tet_optimizer.py`에서 연산자, 취소, 해석 미분, 좌표 변환과 기존 네 진입점을 검증한다. 공개 파이프라인과 재생성 시험의 허용 오차를 유지한다.

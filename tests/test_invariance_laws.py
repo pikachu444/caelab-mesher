@@ -1,5 +1,6 @@
 """Transport and fresh CAD regeneration are distinct tests with fixed baselines."""
 from itertools import product
+import json
 
 import numpy as np
 import pytest
@@ -161,6 +162,13 @@ def test_regeneration(tmp_path, extension, shear):
     pytest.importorskip("gmsh")
     points = np.array(IDEAL["Hex8"]) @ [[13., 0., 0.], [0., 8., 0.], [shear*7, 1.3, 7.]]
     base = _regenerate(tmp_path, "original", extension, points)
+    report = json.loads((tmp_path/"original"/"report.json").read_text())
+    stage = report["certification"]["optimization"]["stage4"]
+    assert 0 < stage["work_units"] <= 192
+    assert sum(stage[k] for k in ("flips_2_3", "flips_3_2", "flips_4_4", "ring_flips")) > 0
+    assert stage["smoothed_nodes"] > 0
+    for stat in ("min", "median"):
+        assert stage[f"raw_sj_{stat}_after"] > stage[f"raw_sj_{stat}_before"]
     assert (base["topology"]["regions"], base["topology"]["surfaces"]) == (1, 6)
     assert tuple(base["topology"]["euler"]["regions"].values()) == (1,)
     for i, (s, r) in enumerate(product(SCALES, ROTATIONS[1:])):
