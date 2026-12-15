@@ -734,8 +734,9 @@ The Phase 2 exit criteria are recorded below.
 **[GEN-05 PR-C1](https://github.com/pikachu444/caelab-mesher/issues/13) implemented.**
 Public generation supports conformal Tri3/Tet4 and Tri6/Tet10, with an
 optional C3D4 or C3D10 volume include. Use `tri` for a surface and `auto`
-or `tet` for a volume. Both orders support ASCII 4.1 and 2.2. Dominant
-strategies, independent interfaces and surface includes remain unsupported.
+or `tet` for a volume. Both orders support ASCII 4.1 and 2.2. C2 adds the
+two dominant strategies below. Independent interfaces and surface includes
+remain unsupported.
 The Phase 1 limitations on sheet ownership and input units still apply.
 
 **Reference spaces and proof.** `reconstruction/high_order_quality.py`
@@ -842,8 +843,115 @@ with major and minor radii 3 and 1 produced 28,350 Tri6 and 94,376 Tet10
 cells, with 131,719 shared edge IDs and no damping. These are individual
 regeneration checks. They do not establish the full Section 3 matrix.
 
-**Still open.** Mixed generation and interface compatibility belong to
-PR-C2. A sampled CAD check does not enclose all one-sided normal limits at
+**GEN-05 PR-C2 implementation.** The `quad-dominant` surface strategy and
+`hex-dominant` volume strategy use the same imported, imprinted CAD graph
+as the simplex path. No public request enables a replay template.
+
+- **Surface pairing.** Build a dual edge only across opposite uses of an
+  interior edge. Exclude all CAD line segments, including seam segments.
+  Keep protected patches and explicit radial fans intact. A projected
+  centroid must lie in the trim and within the face deviation budget.
+  The oriented Quad4 determinant must be positive and the smaller of SJ
+  and SICN at least 0.15. Solve binary maximum-weight matching with a
+  unit upper bound on incident variables at every triangle. Quantize the
+  score to millionths and order tied choices by topological IDs. The sum
+  of tie weights is below one score unit. Color the free vertex stars,
+  propose a third of a Laplacian step on the carrier, and accept only a
+  better star minimum with every affected facet still admissible.
+- **Product graph.** Pair disjoint cap trims with equal loop counts.
+  A wall connects ordered bottom and top paths through two linking paths,
+  which can be the two uses of one seam. Require complete cap coverage and
+  two uses of every linking path. Opposite orientations on the periodic
+  wire determine rim correspondence. Suppress collinear degree-two splits
+  only in the logical four-side chart. Original edges and split face labels
+  remain in the exported complex. Rank candidates by planar supports,
+  four-side availability, normalized separation and entity IDs.
+- **Integer compatibility.** Start with round-half-even of normalized
+  arc length over the entity cap, quantizing the ratio at eight decimals.
+  Minimize absolute integer deviations with a refinement preference.
+  Constrain paired path sums, all linking depths and opposite logical
+  sides. A shared curve uses one variable. Fixed seeds and washer counts
+  have equal lower and upper bounds. Recheck every reserved count in the
+  saved mesh. This integrates a constant cap on each edge. The underlying
+  triangulation retains the SDK distance and curvature fields.
+- **Realization.** Interpolate opposite traces and subtract their bilinear
+  overlap on every wall and structured section. Project new surface nodes
+  on the original OCC trims. For a general cap, reuse its recombined cells
+  and lift each level's boundary displacement by a least-squares affine
+  part and a discrete harmonic residual with inverse chord-length weights.
+  Extrude each quad to Hex8 and each triangle to Wedge6. Reuse shared wall
+  nodes by following opposite quad edges from the known starting trace.
+  Reject a nonbijective strip, a folded map, failed CAD checks, or a volume
+  discrepancy over 0.5%. Linear swept columns require positive whole-cell
+  bounds, SJ and SICN at least 0.025, minimum-bound/mean determinant at
+  least 0.10 and longest/shortest edge at most 100.
+- **Fallback.** A component sharing faces with an incompatible region
+  uses the common triangulated interface and Stage 4 Tet4 path. No pyramid
+  transition is generated. Local chart failures release the whole affected
+  component. A failed joint projection, elevation or serialized complex
+  check can release all remaining swept components. A fresh worker rebuilds
+  the traces without the rejected sweep constraints. A failed tetrahedral
+  certificate blocks publication. The order never changes. Stage 4 counts
+  refer only to retained tetrahedra.
+- **Verification.** Key every block by dimension, CAD tag and Gmsh type.
+  Canonicalize each face up to cyclic rotation and reversal, retaining
+  its sign. Require two opposite internal uses, exact exterior polygon
+  coverage, a connected region dual, and the surface and region Euler
+  characteristics. A quad and two triangles have different keys. For
+  order 2 register Line3, Tri6, Quad8, Tet10, Hex20 and Wedge15 edges in
+  one table. Shared edge IDs and identical oriented face spaces determine
+  the complete trace. Hex determinant products use exact integer polynomial
+  multiplication with radix slots for all 216 coefficients. The tests
+  compare these with explicit convolution including negative coefficients.
+- **Export and evidence.** Sum integrated measures by entity before the
+  CAD comparison. Linear bricks use two points per direction. Prisms use
+  the triangle centroid and two axial points. Warped Quad4 area uses a
+  two-by-two rule. The `summary.hybrid` fractions divide exterior quad area
+  by exterior area and hex volume by total volume. Wedges contribute only
+  to the volume denominator. Each CAD tag has a recorded method and each
+  tetrahedral fallback has a reason. CalculiX groups sections in ascending
+  Gmsh type order. A comma continues an element across physical lines.
+  Check every restored ID and inverse-permuted row and run the same gates
+  again on the parsed coordinates. The manifest records `types` and also
+  `type` when one family is present.
+
+**PR-C2 regeneration evidence, Windows, 2026-12-15.** Gmsh 4.15.2,
+one thread, relative size 0.15 and seed 17. The BREP cases in
+`tests/test_hybrid_quad_and_sweep.py` used both orders. Regenerate with a
+0.713 rad rotation around (1, 2, 3), translation (3000, −5000, 7000)
+times scale, and scales 0.01, 1 and 100. The four products and three sheets
+kept identical topology summaries and family counts. Across the 1%, 5% and
+50% ranks of SJ, SICN, distortion and normalized determinant lower bound,
+maximum absolute differences were below 2.25e-11 for 24 transformed solid
+runs and 9.36e-11 for 18 transformed sheet runs.
+
+| Case | Cells per order | Observed hex volume fraction |
+|---|---|---:|
+| Shear 0.15, length 6 | 36 bricks | 1 |
+| Shear 0.70, rotation 0.30 rad, taper 0.85 | 243 bricks | 1 |
+| Split trim, shear 0.35, rotation 0.30 rad, taper 0.85 | 168 bricks | 1 |
+| Length 48, width 6, shear 0.45 | 6 bricks | 1 |
+| Seven-face solid with a split planar cap | 40 bricks | 1 |
+| Circular through-hole | 1,050 bricks and 63 prisms | 0.955317 linear, 0.955332 quadratic |
+| Annulus with periodic walls | 506 bricks and 8 prisms | 0.993145 linear, 0.993104 quadratic |
+| Two compatible regions | 60 bricks, one shared face | 1 |
+| Product adjacent to a region without a cap pair | 517 tetrahedra, one shared face | 0 |
+| Same two shapes separated | 27 bricks and 123 tetrahedra | 0.8 |
+| Singular cone | 16,231 tetrahedra | 0 |
+
+The holed quadratic case also had 943 Quad8 and 42 Tri6 facets. Its peak
+carrier residual divided by the local cap was below 6.28e-9. The 2.2 package
+retained both volume blocks on one CAD entity and the C3D20 and C3D15
+sections reopened with the same connectivity. The tests also reject a
+changed continuation, reversed prism, split interface quad, conflicting
+sweep divisions and a false sweep claim. Conflicting counts remain enforced
+on the regenerated tetrahedral mesh.
+
+**Still open.** This detector needs a valid cap pair and single-band
+walls in some direction. It can reuse split trims and alternate cap pairs
+but does not merge arbitrary disconnected or multi-patch cap partitions.
+It does not search all products jointly, build a general polycube or
+guarantee a specified fraction for an arbitrary trimmed cap. A sampled CAD check does not enclose all one-sided normal limits at
 a singular vertex, prove boundary injectivity, bound continuous Hausdorff
 distance or exclude arbitrary inter-cell overlaps. Those release gates,
 the complete benchmark matrix and scaling qualification remain open.

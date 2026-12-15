@@ -17,8 +17,19 @@ adds signed quadratic checks on the saved Tri6 and Tet10 maps and on the
 rounded C3D10 include. The screen uses the minimum corner and Gauss SJ,
 the minimum sampled SICN and the whole-cell Bernstein lower bound.
 Length, altitude, aspect, angle, skew and warpage use the corner skeleton.
-Mixed quadratic families have standalone certificates. Their generation
-and solver admission remain separate work.
+PR-C2 applies the same screen to generated Quad4/8, Hex8/20 and Wedge6/15
+blocks. The per-entity summary concatenates metrics and IDs from every family
+on the entity before computing ranks and Off counts. A prescribed division
+or washer count is fixed during integer propagation. A contradictory product
+releases its interface component to the conformal tetrahedral fill. Reopening
+checks explicit counts and inferred sweep counts on the saved line elements.
+
+For a proposed linear column the ratio of its Bernstein determinant lower
+bound to its mean determinant must reach 0.10. Its longest edge must be at
+most 100 times its shortest edge. Both are project screening limits.
+The quadratic distortion statistic uses the minimum divided by the maximum
+at the declared integration points. Solver selection, loads and adoption
+remain downstream.
 
 ## Feature-to-stage mapping
 
@@ -26,8 +37,8 @@ and solver admission remain separate work.
 |---|---|---|---|---|
 | Geometry cleanup and shared perimeters | Stage 1 validates entity tags and records crease and lock sets. Stage 2 shares and checks ordered traces. | Virtual edge toggle, zone cuts, cleanup and reversible defeaturing with ancestry and clearance checks | Propagate labels through hybrid partitions | Preprocessor picks entities and previews changes |
 | CAD controls and batch scenarios | Stages 1–2 resolve `MeshControls`, size cones, exact edge divisions, curvature and washer fields on planar and OCC charts | Re-resolve changed topology, protected local remeshing | Structured washer rows, quad fronts, hex cores and layer transitions | Preprocessor control tree and saved selections, workbench batch scheduling |
-| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | PR-B1 implements Stage 4 `reconstruct_cavity` and `fix_quality` for Tet4, including flips, insertion, untangling and chart-constrained barrier smoothing | PR-C1 implements quadratic Gauss and Bernstein certification. Mixed-family generation remains open. | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
-| Interfaces and export | One conformal CAD complex, opposite interface uses, MSH 4.1, optional C3D4 read-back and bound reports | PR-B1 protects each oriented material skin and shared interface through every transaction | Prove matching high-order traces and mixed transitions | Hosts resolve application identities and solver-specific sets |
+| Quality legend and solver profiles | Shared linear metrics and `QualityCriteria`, weighted QI, Off IDs and optional Stage 6 gate for saved Tri3/Tet4 blocks | PR-B1 implements Stage 4 `reconstruct_cavity` and `fix_quality` for Tet4, including flips, insertion, untangling and chart-constrained barrier smoothing | PR-C1 implements quadratic Gauss and Bernstein certification. PR-C2 checks mixed generated families and sums their measures per CAD entity. | Preprocessor highlights IDs and owns adoption, solver binding and undo. Workbench owns runs and results. |
+| Interfaces and export | One conformal CAD complex, opposite interface uses, MSH 4.1, optional C3D4 read-back and bound reports | PR-B1 protects each oriented material skin and shared interface through every transaction | PR-C2 shares edge nodes and polygon cycles, then reads typed CalculiX sections including continuations | Hosts resolve application identities and solver-specific sets |
 
 [PR-B1 for GEN-04](https://github.com/pikachu444/caelab-mesher/issues/10)
 implements the second part of the [local quality workflow](https://github.com/pikachu444/caelab-mesher/issues/7).

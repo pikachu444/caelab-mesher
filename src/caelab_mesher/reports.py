@@ -287,31 +287,69 @@ def _linear_assets(source, folder, name, data, verify):
     verification = data.get("verification")
     if type(order) is not int or order not in (1, 2) or version not in ("4.1", "2.2"):
         _fail("Invalid mesh export profile.", path)
-    if order == 2 or version == "2.2":
+    if order == 2 or version == "2.2" or options.get("strategy") in ("quad-dominant", "hex-dominant"):
         if (not isinstance(verification, dict) or verification.get("msh_version") != version
                 or verification.get("round_trip") is not True):
             _fail("Missing mesh read-back verification.", path)
     if version == "2.2":
         required.add("mesh.msh22.meta.json")
+    summary = data["summary"]
+    counts = summary.get("counts", {})
+    strategy = options.get("strategy")
+    hybrid = strategy in ("quad-dominant", "hex-dominant")
+    solid = options.get("dimension") == 3
+    surfaces = {"tri6", "quad8"} if order == 2 else {"tri3", "quad4"}
+    volumes = ({"tet10": "C3D10", "hex20": "C3D20", "wedge15": "C3D15"} if order == 2
+               else {"tet4": "C3D4", "hex8": "C3D8", "wedge6": "C3D6"})
+    if hybrid:
+        info = summary.get("hybrid")
+        allowed = surfaces | (set(volumes) if solid else set())
+        if order == 1 and solid and not options.get("calculix"):
+            allowed.add("pyramid5")
+        if (not isinstance(info, dict) or info.get("strategy") != strategy or data.get("strategy") != strategy
+                or solid != (strategy == "hex-dominant") or not isinstance(counts, dict)
+                or not set(counts) <= allowed or not set(counts) & surfaces
+                or (solid and not set(counts).difference(surfaces))
+                or not all(type(v) is int and v > 0 for v in counts.values())
+                or not isinstance(info.get("region_strategies"), dict)
+                or not isinstance(info.get("fallback_reasons"), dict)
+                or not all(type(info.get(k)) in (int, float) and 0 <= info[k] <= 1
+                           for k in ("quad_area_fraction", "hex_volume_fraction"))):
+            _fail("Invalid hybrid generation summary.", path)
+        methods = info["region_strategies"]
+        support = data.get("support")
+        allowed_methods = {"swept_hex", "swept_wedge", "tet_fallback"} if solid else {"quad_recombined", "tri_retained"}
+        if (not isinstance(support, dict) or not isinstance(support.get("hybrid"), dict)
+                or any(info.get(k) != support["hybrid"].get(k) for k in ("region_strategies", "fallback_reasons"))
+                or not methods or set(methods) != set(support.get("regions" if solid else "areas", {}))
+                or not all(isinstance(v, str) and v in allowed_methods for v in methods.values())
+                or (info["hex_volume_fraction"] > 0) != bool({"hex8", "hex20"} & counts.keys())
+                or (info["quad_area_fraction"] > 0 and not {"quad4", "quad8"} & counts.keys())
+                or ("swept_hex" in methods.values()) != (info["hex_volume_fraction"] > 0)
+                or ("tet_fallback" in methods.values()) != bool({"tet4", "tet10"} & counts.keys())
+                or (not solid and ("quad_recombined" in methods.values()) != (info["quad_area_fraction"] > 0))
+                or set(info["fallback_reasons"]) != {k for k, v in methods.items() if v == "tet_fallback"}
+                or not all(isinstance(v, str) and v for v in info["fallback_reasons"].values())):
+            _fail("Incomplete hybrid region coverage.", path)
     if order == 2:
-        summary = data["summary"]
         audit = summary.get("high_order")
-        counts = summary.get("counts", {})
         if (not isinstance(audit, dict) or not isinstance(counts, dict)
-                or set(counts) != ({"tri6", "tet10"} if options.get("dimension") == 3 else {"tri6"})
+                or (not hybrid and set(counts) != ({"tri6", "tet10"} if solid else {"tri6"}))
                 or not all(type(v) is int and v > 0 for v in counts.values())
                 or audit.get("certified_cells") != sum(counts.values())
                 or verification.get("bernstein") != audit):
             _fail("Incomplete quadratic certificate.", path)
-        if options.get("calculix"):
-            ccx = summary.get("calculix")
-            check = verification.get("calculix")
-            if (not isinstance(ccx, dict) or ccx.get("counts") != counts
-                    or not isinstance(ccx.get("high_order"), dict)
-                    or ccx["high_order"].get("certified_cells") != sum(counts.values())
-                    or not isinstance(check, dict) or check.get("type") != "C3D10"
-                    or check.get("connectivity_bijection") is not True or check.get("positive_jacobians") is not True):
-                _fail("Incomplete CalculiX read-back verification.", path)
+    if (order == 2 or hybrid) and options.get("calculix"):
+        ccx = summary.get("calculix")
+        check = verification.get("calculix") if isinstance(verification, dict) else None
+        types = [name for family, name in volumes.items() if family in counts]
+        if (not types or not isinstance(ccx, dict) or ccx.get("counts") != counts
+                or (order == 2 and (not isinstance(ccx.get("high_order"), dict)
+                                    or ccx["high_order"].get("certified_cells") != sum(counts.values())))
+                or not isinstance(check, dict) or check.get("types", [check.get("type")]) != types
+                or (len(types) == 1 and check.get("type") != types[0])
+                or check.get("connectivity_bijection") is not True or check.get("positive_jacobians") is not True):
+            _fail("Incomplete CalculiX read-back verification.", path)
     if data["options"].get("calculix"):
         required.add("mesh.inp")
     if (not isinstance(table, dict) or set(table) != required

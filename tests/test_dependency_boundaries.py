@@ -70,7 +70,10 @@ def layer(module):
 
 
 def test_package_has_expected_size():
-    assert len(ALL) > 120
+    assert len(ALL) >= 158  # 155 through C1, two pure kernels and one OCC adapter in C2
+    assert {"caelab_mesher.reconstruction.quad_recombination",
+            "caelab_mesher.reconstruction.sweep_topology",
+            "caelab_mesher.adapters.occ_sweep"} <= {name for name, _ in ALL}
 
 
 @pytest.mark.parametrize("name,path", ALL, ids=[n for n, _ in ALL])

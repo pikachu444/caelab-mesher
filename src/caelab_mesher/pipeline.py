@@ -88,13 +88,14 @@ def _validate(r):
         raise MesherError("invalid_request", "Expected MeshRequest with Sizing")
     if type(r.dimension) is not int or r.dimension not in (2, 3):
         raise MesherError("invalid_request", "Dimension must be 2 or 3")
-    if (isinstance(r.strategy, str) and r.strategy.endswith("-dominant")) or (r.calculix and r.dimension != 3):
-        raise MesherError("unsupported_profile", "Only simplex strategies and 3D CalculiX export are supported")
+    strategies = ("auto", "tet", "hex-dominant") if r.dimension == 3 else ("tri", "quad-dominant")
+    if ((isinstance(r.strategy, str) and r.strategy.endswith("-dominant") and r.strategy not in strategies)
+            or (r.calculix and r.dimension != 3)):
+        raise MesherError("unsupported_profile", "Unsupported strategy or CalculiX export for this dimension")
     for name, choices in (("interfaces", ("conformal",)), ("order", (1, 2)), ("msh_version", ("4.1", "2.2"))):
         value = getattr(r, name)
         if type(value) is not type(choices[0]) or value not in choices:
             raise MesherError("unsupported_profile", f"Unsupported {name}, expected one of {choices}")
-    strategies = ("auto", "tet") if r.dimension == 3 else ("tri",)
     for name, choices in (("strategy", strategies), ("calculix", (True, False))):
         value = getattr(r, name)
         if type(value) is not type(choices[0]) or value not in choices:

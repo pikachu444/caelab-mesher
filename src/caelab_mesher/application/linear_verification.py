@@ -1,18 +1,39 @@
-"""Neutral incidence, geometry and signed quality checks on serialized simplices."""
-from collections import Counter
+"""Neutral incidence, geometry and signed quality checks on serialized cell complexes."""
+from collections import Counter, defaultdict
 from itertools import combinations
 from math import asin, ceil, radians, tau
 
 import numpy as np
 
-from ..adapters.calculix_blocks import CCX_ORDER, ccx_element_block, ccx_node_block
+from ..adapters.calculix_blocks import CCX_ORDER, CCX_TYPES, ccx_element_block, ccx_node_block
+from ..adapters.gmsh_quality import FAMILIES
+from ..adapters.msh_worker import ELEMENT_TYPES
 from ..adapters.msh_writer import read_msh_package
+from ..adapters.quadratic_elevation import ELEVATION
 from ..errors import MesherError
 from ..reconstruction import high_order_quality as quadratic
-from ..reconstruction.linear_quality import CornerLimit, corner_attainment, element_quality
+from ..reconstruction.linear_quality import CornerLimit, cell_measures, corner_attainment, element_quality, sweep_distortion
 from ..reconstruction.mesh_controls import MeshControls
 from ..reconstruction.quality_criteria import QualityCriteria, metrics_from_quality, summarize_criteria
-from ..reconstruction.tet_topology_repair import _FACES, _parity, _skin_incidence
+from ..reconstruction.mesh_complex import _FACES, _parity, _require_single_component
+from ..reconstruction.mesh_complex import _skin_incidence as _tet_skin
+
+_LINEAR = {target: kind for kind, (target, _, _) in ELEVATION.items()}
+
+
+def _blocks(mesh, order):
+    by_key = {}
+    allowed = {15, *_LINEAR} if order == 2 else {15, *ELEVATION, 7}
+    for block in mesh["blocks"]:
+        kind, dim = block["element_type"], block["dimension"]
+        key = dim, block["entity_tag"], kind
+        if (kind not in allowed or key in by_key or not block["ids"]
+                or len(block["ids"]) != len(block["connectivity"])
+                or dim != ELEMENT_TYPES[kind][1]
+                or any(len(row) != ELEMENT_TYPES[kind][3] for row in block["connectivity"])):
+            raise ValueError("Unexpected element block")
+        by_key[key] = block
+    return by_key
 
 
 def read_candidate(path, generated, order=1):
@@ -25,42 +46,95 @@ def read_candidate(path, generated, order=1):
     original = np.array([generated["nodes"][str(i)] for i in ids])
     if np.max(np.linalg.norm(points - original, axis=1)) / generated["support"]["diameter"] > 1e-10:
         raise ValueError("MSH coordinates changed in serialization")
-    blocks = {(b["dimension"], b["entity_tag"]): b for b in mesh["blocks"]}
-    kinds = (15, 8, 9, 11) if order == 2 else (15, 1, 2, 4)
-    if len(blocks) != len(mesh["blocks"]) or any(
-            b["element_type"] != kinds[d] for (d, _), b in blocks.items()):
-        raise ValueError("Unexpected element block")
-    saved = [{key: b[key] for key in ("dimension", "entity_tag", "ids", "connectivity")}
-             for (d, _), b in blocks.items() if d >= 1]
-    if saved != generated["blocks"]:
+    blocks = _blocks(mesh, order)
+    saved = {key: (b["ids"], b["connectivity"]) for key, b in blocks.items() if key[0]}
+    expected = {(b["dimension"], b["entity_tag"], b["element_type"]): (b["ids"], b["connectivity"])
+                for b in generated["blocks"]}
+    if saved != expected or len(expected) != len(generated["blocks"]):
         raise ValueError("MSH labels or ordered connectivity changed")
     mesh["witnesses"] = generated["witnesses"]
     mesh["elevation"] = generated.get("elevation")
     return mesh
 
 
+def include_types(mesh):
+    return [CCX_TYPES[k] for k in sorted({b["element_type"] for b in mesh["blocks"] if b["dimension"] == 3})]
+
+
+def _read_include(path, mesh):
+    """Read our free-format subset, retaining the association of every ID with its type."""
+    lines = iter(path.read_text(encoding="ascii").splitlines())
+    if next(lines, None) != "*NODE":
+        raise ValueError("Invalid CalculiX node header")
+    nodes, elements, seen = {}, {}, set()
+    types = {name: k for k, name in CCX_TYPES.items()}
+    inverse = {k: np.argsort(order).tolist() for k, order in CCX_ORDER.items()}
+    kind, pending = None, []
+    for line in lines:
+        if line.startswith("*"):
+            header = line.replace(" ", "").split("=")
+            if pending or len(header) != 2 or header[0] != "*ELEMENT,TYPE" or header[1] not in types:
+                raise ValueError("Invalid CalculiX element header or truncated continuation")
+            kind = types[header[1]]
+            if kind in seen:
+                raise ValueError("Repeated CalculiX element section")
+            seen.add(kind)
+            continue
+        fields = line.removesuffix(",").split(",")
+        if len(line) > 132 or len(fields) > 16 or any(not f or len(f) > 20 for f in fields):
+            raise ValueError("Invalid CalculiX fields")
+        if kind is None:
+            if len(fields) != 4 or line.endswith(",") or int(fields[0]) in nodes:
+                raise ValueError("Invalid CalculiX node row")
+            nodes[int(fields[0])] = list(map(float, fields[1:]))
+            continue
+        pending.extend(map(int, fields))
+        width = len(CCX_ORDER[kind])+1
+        if line.endswith(",") and len(pending) < width:
+            continue
+        if line.endswith(",") or len(pending) != width or pending[0] in elements:
+            raise ValueError("Invalid CalculiX element row or continuation")
+        elements[pending[0]] = kind, [pending[i+1] for i in inverse[kind]]
+        pending = []
+    ids = mesh["nodes"]["ids"]
+    if (pending or len(nodes) != len(ids) or set(nodes) != set(ids)
+            or seen != {b["element_type"] for b in mesh["blocks"] if b["dimension"] == 3}):
+        raise ValueError("Changed CalculiX inventory or unfinished continuation")
+    parsed = []
+    for b in mesh["blocks"]:
+        if b["dimension"] != 3:
+            parsed.append(b)
+            continue
+        rows = []
+        for i, row in zip(b["ids"], b["connectivity"], strict=True):
+            cell = elements.pop(i, None)
+            if cell != (b["element_type"], row):
+                raise ValueError("CalculiX identifiers or connectivity changed")
+            rows.append(cell[1])
+        parsed.append({**b, "connectivity": rows})
+    if elements:
+        raise ValueError("Extra CalculiX elements")
+    return {**mesh, "blocks": parsed, "nodes": {**mesh["nodes"], "coordinates": [nodes[i] for i in ids]}}
+
+
 def write_include(path, mesh):
     nodes = mesh["nodes"]
-    text, _ = ccx_node_block(nodes["ids"], nodes["coordinates"])
-    rows = [(i, *row) for b in mesh["blocks"] if b["dimension"] == 3
-            for i, row in zip(b["ids"], b["connectivity"])]
-    cells = np.array(rows)
-    kind = 11 if cells.shape[1] == 11 else 4
-    elements = ccx_element_block(cells[:, 0], cells[:, 1:], gmsh_type=kind)
-    header = "*ELEMENT, TYPE=C3D10" if kind == 11 else "*ELEMENT,TYPE=C3D4"
-    path.write_bytes(("*NODE\n" + text + header + "\n" + elements).encode("ascii"))
-    lines = path.read_text(encoding="ascii").splitlines()
-    n = len(nodes["ids"])
-    if lines[0] != "*NODE" or lines[n+1] != header:
-        raise ValueError("Invalid CalculiX include headers")
-    parsed = [line.split(",") for line in lines[1:n+1]]
-    saved = np.array([list(map(int, line.split(","))) for line in lines[n+2:]])
-    if ([int(row[0]) for row in parsed] != nodes["ids"] or saved.shape != cells.shape
-            or not np.array_equal(saved[:, 0], cells[:, 0])
-            or not np.array_equal(saved[:, 1:][:, np.argsort(CCX_ORDER[kind])], cells[:, 1:])):
-        raise ValueError("CalculiX identifiers or connectivity changed")
-    xyz = np.array([row[1:] for row in parsed], float)
-    return {**mesh, "nodes": {**nodes, "coordinates": xyz}}
+    text, rounded = ccx_node_block(nodes["ids"], nodes["coordinates"])
+    groups = defaultdict(list)
+    for b in mesh["blocks"]:
+        if b["dimension"] == 3:
+            groups[b["element_type"]].append(b)
+    with path.open("w", encoding="ascii", newline="\n") as stream:
+        stream.write("*NODE\n" + text)
+        for kind, blocks in sorted(groups.items()):
+            header = "*ELEMENT,TYPE=C3D4" if kind == 4 else f"*ELEMENT, TYPE={CCX_TYPES[kind]}"
+            stream.write(header+"\n")
+            for block in blocks:
+                stream.write(ccx_element_block(block["ids"], block["connectivity"], gmsh_type=kind))
+    parsed = _read_include(path, mesh)
+    if not np.array_equal(rounded, parsed["nodes"]["coordinates"]):
+        raise ValueError("Changed CalculiX coordinates")
+    return parsed
 
 
 def _shared_edges(mesh, index, xyz, local_h, budget):
@@ -70,10 +144,11 @@ def _shared_edges(mesh, index, xyz, local_h, budget):
         d, tag = block["dimension"], block["entity_tag"]
         if not d:
             continue
-        pattern = quadratic.EDGES[("line3", "tri6", "tet10")[d-1]]
+        _, family, count = ELEVATION[_LINEAR[block["element_type"]]]
+        pattern = quadratic.EDGES[family]
         for row in block["connectivity"]:
-            corners.update(row[:d+1])
-            for (i, j), mid in zip(pattern, row[d+1:], strict=True):
+            corners.update(row[:count])
+            for (i, j), mid in zip(pattern, row[count:], strict=True):
                 edge = tuple(sorted((row[i], row[j])))
                 if edge not in edges:
                     if mesh["node_entities"][str(mid)] != [d, tag]:
@@ -119,7 +194,7 @@ def _distribution(values, ids):
             "quantiles": np.sort(values)[indices].tolist()}
 
 
-def _trace(face, triangles, lines, support):
+def _trace(face, patches, lines, support):
     key = str(face)
     trims = support["trims"][key]
     uses = Counter(map(abs, trims))
@@ -127,7 +202,8 @@ def _trace(face, triangles, lines, support):
     seams = {t for t, n in uses.items() if n == 2 and t in trims and -t in trims}
     if any(n != 1 and t not in seams for t, n in uses.items()):
         raise ValueError(f"Ambiguous trim uses on face {face}")
-    directed = Counter((a, b) for i, j, k in triangles for a, b in ((i, j), (j, k), (k, i)))
+    directed = Counter((a, b) for patch in patches for row in patch.tolist()
+                       for a, b in zip(row, row[1:]+row[:1]))
     boundary = {tuple(sorted((i, j))) for i, j in directed if (j, i) not in directed}
     expected = {tuple(sorted(edge)) for tag in uses.keys()-seams-collapsed for edge in lines[tag]}
     for tag in seams:
@@ -136,7 +212,7 @@ def _trace(face, triangles, lines, support):
     if max(directed.values()) != 1 or boundary != expected:
         raise ValueError(f"Face {face} has inconsistent oriented edges or trim coverage")
     edges = (len(directed) + len(boundary)) // 2
-    chi = len(np.unique(triangles)) - edges + len(triangles)
+    chi = len({a for a, _ in directed}) - edges + sum(map(len, patches))
     # Start with the cut UV domain, then identify duplicated endpoints and
     # paired seam edges and contract the zero-length edges at physical poles.
     vertices = {abs(v) for t in uses for v in support["edges"][str(t)]}
@@ -147,15 +223,63 @@ def _trace(face, triangles, lines, support):
     return chi
 
 
-def _region_euler(cells, face_count, faces, support):
+def _cycle(row):
+    """Canonical unoriented polygon and sign. Preserve adjacency, including quad diagonals."""
+    at = row.index(min(row))
+    ring = row[at:]+row[:at]
+    if ring[1] < ring[-1]:
+        return tuple(ring), 1
+    return (ring[0], *ring[:0:-1]), -1
+
+
+def _skin_incidence(volumes, patches):
+    """Match entire polygons, with opposite internal uses and one face-connected region."""
+    if len(volumes) == 1 and volumes[0][0] == 4 and all(p.shape[1] == 3 for p in patches):
+        cells = volumes[0][1]
+        skin = np.concatenate(patches)
+        keys, _, signs = _tet_skin(cells[:, _FACES].reshape(-1, 3), skin, len(cells))
+        edges = np.sort(cells[:, list(combinations(range(4), 2))].reshape(-1, 2), axis=1)
+        chi = len(np.unique(cells))-len(np.unique(edges, axis=0))+len(keys)-len(cells)
+        return chi, signs*_parity(skin)
+    uses, vertices, edges = {}, set(), set()
+    left, right = [], []
+    n = 0
+    for kind, cells in volumes:
+        for cell in cells.tolist():
+            vertices.update(cell)
+            for face in FAMILIES[kind][1]:
+                key, sign = _cycle([cell[j] for j in face])
+                if key in uses:
+                    if uses[key] is None or uses[key][0] != -sign:
+                        raise ValueError("Non-manifold or inconsistently oriented mixed face")
+                    left.append(uses[key][1])
+                    right.append(n)
+                    uses[key] = None
+                else:
+                    uses[key] = sign, n
+                    edges.update((min(a, b), max(a, b)) for a, b in zip(key, key[1:]+key[:1]))
+            n += 1
+    skin = {key: use[0] for key, use in uses.items() if use is not None}
+    relative = []
+    for patch in patches:
+        for row in patch.tolist():
+            key, sign = _cycle(row)
+            if key not in skin:
+                raise ValueError("Missing or hanging polygon on region skin")
+            relative.append(sign*skin.pop(key))
+    if skin:
+        raise ValueError("Incomplete mixed region skin")
+    _require_single_component(n, left, right)
+    return len(vertices)-len(edges)+len(uses)-n, np.array(relative)
+
+
+def _region_euler(chi, faces, support):
     # For a compact orientable 3-manifold chi(boundary) = 2 chi(region).
     # Compute the two sides independently from CAD loops and mesh incidence.
     curves = {abs(e) for f in faces for e in support["trims"][str(f)]}
     vertices = {abs(v) for e in curves for v in support["edges"][str(e)]}
     boundary = len(vertices) - len(curves.difference(support["collapsed"]))
     boundary += sum(2-support["loop_counts"][str(f)] for f in faces)
-    edges = np.sort(cells[:, list(combinations(range(4), 2))].reshape(-1, 2), axis=1)
-    chi = len(np.unique(cells)) - len(np.unique(edges, axis=0)) + face_count - len(cells)
     if 2*chi != boundary:
         raise ValueError("Region Euler characteristic differs from CAD boundary")
     return chi
@@ -292,16 +416,34 @@ def verify(mesh, support, options):
     ids = mesh["nodes"]["ids"]
     xyz = np.asarray(mesh["nodes"]["coordinates"])
     index = {i: j for j, i in enumerate(ids)}
-    blocks = {(b["dimension"], b["entity_tag"]): b for b in mesh["blocks"]}
-    rows = {(d, t): np.array([[index[i] for i in row] for row in b["connectivity"]])
-            for (d, t), b in blocks.items()}
-    curved = options.get("order", 1) == 2
+    order = options.get("order", 1)
+    blocks = _blocks(mesh, order)
+    if options.get("calculix") and any(kind == 7 for _, _, kind in blocks):
+        raise ValueError("Pyramid5 has no supported CalculiX include type")
+    full_rows = {k: np.array([[index[i] for i in row] for row in b["connectivity"]])
+                 for k, b in blocks.items()}
+    curved = order == 2
+    rows = {}
+    patches, volumes = defaultdict(list), defaultdict(list)
+    for k, c in full_rows.items():
+        d, tag, kind = k
+        linear = _LINEAR.get(kind, kind)
+        rows[k] = c[:, :ELEVATION[linear][2]] if curved and d else c
+        if d == 2:
+            patches[tag].append(rows[k])
+        if d == 3:
+            volumes[tag].append((linear, rows[k]))
+    if (set(patches) != set(map(int, support["areas"])) or
+            set(volumes) != (set(map(int, support["regions"])) if options["dimension"] == 3 else set())):
+        raise ValueError("Missing CAD entity coverage")
     if curved:
         audit = _shared_edges(mesh, index, xyz, local_h, options["sizing"]["deviation_over_h"])
-        full_rows = rows
-        rows = {(d, t): c[:, :d+1] for (d, t), c in rows.items()}
-    lines = {t: c for (d, t), c in rows.items() if d == 1}
+    traces = {(d, t): c for (d, t, _), c in rows.items() if d < 2}
+    lines = {t: c for (d, t), c in traces.items() if d == 1}
     _verify_controls(support, lines, options)
+    for tag, count in support.get("hybrid", {}).get("edge_divisions", {}).items():
+        if len(lines.get(int(tag), ())) != count:
+            raise ValueError(f"Sweep division count changed on saved curve {tag}")
     limits = support.get("applied_controls", {}).get("curvature", {})
 
     def check_deviation(dim, tag, sag):
@@ -321,7 +463,7 @@ def verify(mesh, support, options):
         a, b = (np.asarray(support["vertices"][str(abs(i))]) for i in ends)
         line = lines[int(tag)]
         if (not np.array_equal(line[:-1, 1], line[1:, 0])
-                or {line[0, 0], line[-1, 1]} != {rows[0, abs(i)][0, 0] for i in ends}):
+                or {line[0, 0], line[-1, 1]} != {traces[0, abs(i)][0, 0] for i in ends}):
             raise ValueError(f"Broken trim chain {tag}")
         sequence = np.r_[line[:, 0], line[-1, 1]]
         chain = xyz[sequence]
@@ -344,7 +486,7 @@ def verify(mesh, support, options):
         residual = np.linalg.norm(chain-a-np.clip(u, 0, 1)[:, None]*delta, axis=1)
         max_residual = max(max_residual, float(residual.max())/local_h(1, tag))
     for tag, point in support["vertices"].items():
-        vertex = xyz[rows[0, int(tag)][0, 0]]
+        vertex = xyz[traces[0, int(tag)][0, 0]]
         max_residual = max(max_residual, float(np.linalg.norm(vertex-point))/local_h(0, tag))
 
     quality, counts, interface_signs = {}, {}, {}
@@ -352,26 +494,48 @@ def verify(mesh, support, options):
     missed_targets = []
     records = []
     evaluations = {}
-    for (dim, tag), block in blocks.items():
+    exterior = {}
+    for face, patch in patches.items():
+        euler["surfaces"][str(face)] = _trace(face, patch, lines, support)
+    for tag, groups in volumes.items():
+        faces = [abs(f) for f in support["regions"][str(tag)]]
+        chi, relative = _skin_incidence(groups, [p for f in faces for p in patches[f]])
+        euler["regions"][str(tag)] = _region_euler(chi, faces, support)
+        offset = 0
+        exterior[tag] = set()
+        for face in faces:
+            n = sum(map(len, patches[face]))
+            use = relative[offset:offset+n]
+            if not np.all(use == use[0]):
+                raise ValueError(f"Inconsistent region side on CAD face {face}")
+            if use[0] > 0:
+                exterior[tag].add(face)
+            owners = interface_signs.setdefault(face, [])
+            if owners and (len(owners) > 1 or owners[0] != -use[0]):
+                raise ValueError(f"Inconsistent interface orientation on face {face}")
+            owners.append(use[0])
+            offset += n
+    measures = defaultdict(dict)
+    for (dim, tag, kind), block in blocks.items():
         if dim < 2:
             continue
-        cells = rows[dim, tag]
+        cells = rows[dim, tag, kind]
         key = str(tag)
-        family = "tri3" if dim == 2 else "tet4"
+        linear = _LINEAR.get(kind, kind)
+        family = FAMILIES[linear][0]
         points = xyz[cells]
         normal = None
-        outward = set()
         if dim == 2:
-            euler["surfaces"][key] = _trace(tag, cells, lines, support)
             if witnesses:
-                face = witnesses["faces"][key]
+                face = witnesses["faces"][f"{tag}:{linear}"]
                 normal = np.asarray(face["normals"])
                 vertices = xyz[[index[i] for i in face["ids"]]]
                 residual = np.linalg.norm(vertices-face["points"], axis=1).max()
                 sag = np.linalg.norm(points.mean(axis=1)-face["centers"], axis=1).max()
                 max_deviation = max(max_deviation, check_deviation(2, tag, sag))
                 if curved:
-                    samples, areas = quadratic.tri6_gauss_geometry(xyz[full_rows[dim, tag]])
+                    samples, areas = quadratic.surface_gauss_geometry(
+                        FAMILIES[kind][0], xyz[full_rows[dim, tag, kind]])
                     normals = np.asarray(face["gauss_normals"])
                     signed = (areas*normals).sum(axis=-1)
                     scale = np.linalg.norm(areas, axis=-1)*np.linalg.norm(normals, axis=-1)
@@ -387,36 +551,16 @@ def verify(mesh, support, options):
                 normal = support["normals"][key]
                 residual = np.abs((points-support["centers"][key]) @ normal).max()
             max_residual = max(max_residual, float(residual)/local_h(2, tag))
-            measure = support["areas"][key]
-        else:
-            faces = [abs(i) for i in support["regions"][key]]
-            skin = np.concatenate([rows[2, f] for f in faces])
-            keys, _, signs = _skin_incidence(cells[:, _FACES].reshape(-1, 3), skin, len(cells))
-            euler["regions"][key] = _region_euler(cells, len(keys), faces, support)
-            offset = 0
-            for f in faces:
-                n = len(rows[2, f])
-                use = signs[offset:offset+n]
-                relative = use * _parity(rows[2, f])
-                if not np.all(relative == relative[0]):
-                    raise ValueError(f"Inconsistent region side on CAD face {f}")
-                if relative[0] > 0:
-                    outward.add(f)
-                if f in interface_signs and not np.array_equal(interface_signs[f][0], -use):
-                    raise ValueError(f"Inconsistent interface orientation on face {f}")
-                interface_signs.setdefault(f, []).append(use)
-                if len(interface_signs[f]) > 2:
-                    raise ValueError(f"Ambiguous region ownership on face {f}")
-                offset += n
-            measure = support["volumes"][key]
-        proofs = _limits(support, rows, dim, tag, cells, xyz, h, outward)
+        proofs = (_limits(support, traces, dim, tag, cells, xyz, h, exterior.get(tag, set()))
+                  if linear in (2, 4) else {})
         normalized = (points-points[:, :1])/h
         q = element_quality(family, normalized, normal=normal)
         _admit(q, proofs, block["ids"], family, tag, records)
+        distortion = sweep_distortion(family, normalized, q) if linear in (5, 6) else np.ones(len(cells))
         linear_family = family
         if curved:
-            family = "tri6" if dim == 2 else "tet10"
-            q = quadratic.element_quality(family, xyz[full_rows[dim, tag]], normal=normal, h=h)
+            family = FAMILIES[kind][0]
+            q = quadratic.element_quality(family, xyz[full_rows[dim, tag, kind]], normal=normal, h=h)
             failed = ~q.certified_positive | (q.distortion < .10) | (q.gauss_sj.min(axis=1) < .025)
             if failed.any():
                 i = int(np.flatnonzero(failed)[0])
@@ -431,22 +575,20 @@ def verify(mesh, support, options):
             values = metrics_from_quality(linear_family, normalized, q, h)
             if curved:
                 values["sj"] = q.sj
-            evaluations[key] = values, block["ids"]
-        if curved:
-            ratio = q.measure.sum() / (measure / h**dim)
-        elif dim == 2:
-            a, b, c = points.transpose(1, 0, 2)
-            ratio = np.linalg.norm(np.cross(b-a, c-a), axis=1).sum() / (2*measure)
-        else:
-            ratio = q.determinant_lower.sum() / 6 / (measure / h**3)
-        if not np.isfinite(ratio) or abs(ratio-1) > .005:
-            raise ValueError(f"CAD measure ratio {ratio} on entity {(dim, tag)}")
+            group_ids = block["ids"]
+            if key in evaluations:
+                previous, previous_ids = evaluations[key]
+                values = {k: np.concatenate((previous[k], v)) for k, v in values.items()}
+                group_ids = previous_ids+group_ids
+            evaluations[key] = values, group_ids
+        measures[dim, tag][family] = float(q.measure.sum()*h**dim if curved
+                                            else cell_measures(family, points).sum())
         counts[family] = counts.get(family, 0) + len(cells)
         quality.setdefault(family, {})[key] = {
-            "count": len(cells), "relative_measure_error": float(abs(ratio-1)),
+            "count": len(cells),
             "sj": _distribution(q.sj, block["ids"]), "sicn": _distribution(q.sicn, block["ids"]),
             "det_over_h_dim": _distribution(q.determinant_lower, block["ids"]),
-            "distortion": _distribution(q.distortion if curved else np.ones(len(cells)), block["ids"])}
+            "distortion": _distribution(q.distortion if curved else distortion, block["ids"])}
         if curved:
             i, k = np.unravel_index(q.gauss.argmin(), q.gauss.shape)
             quality[family][key].update(
@@ -459,6 +601,13 @@ def verify(mesh, support, options):
                 if value < target:
                     missed_targets.append({"family": family, "entity": tag, "metric": metric,
                                            "rank": rank, "target": target, "observed": value})
+    for (dim, tag), parts in measures.items():
+        measure = support["areas" if dim == 2 else "volumes"][str(tag)]
+        ratio = sum(parts.values())/measure
+        if not np.isfinite(ratio) or abs(ratio-1) > .005:
+            raise ValueError(f"CAD measure ratio {ratio} on entity {(dim, tag)}")
+        for family in parts:
+            quality[family][str(tag)]["relative_measure_error"] = float(abs(ratio-1))
     if not np.isfinite(max_residual) or max_residual > min(1e-7, options["sizing"]["deviation_over_h"]):
         raise ValueError(f"CAD carrier residual/h exceeds budget ({max_residual})")
     if not np.isfinite(max_deviation) or max_deviation > options["sizing"]["deviation_over_h"]:
@@ -467,6 +616,16 @@ def verify(mesh, support, options):
                 "interfaces": sum(len(uses) == 2 for uses in interface_signs.values()),
                 "region_faces": {k: sorted(map(abs, v)) for k, v in support["regions"].items()}}
     extra = {}
+    if options.get("strategy") in ("quad-dominant", "hex-dominant"):
+        def fraction(dim, prefix):
+            parts = [(family, amount) for (d, t), group in measures.items()
+                     if d == dim and (d == 3 or len(interface_signs.get(t, ())) < 2)
+                     for family, amount in group.items()]
+            total = sum(amount for _, amount in parts)
+            return sum(amount for family, amount in parts if family.startswith(prefix))/total if total else 0.
+
+        extra["hybrid"] = {**support["hybrid"], "strategy": options["strategy"],
+                           "quad_area_fraction": fraction(2, "quad"), "hex_volume_fraction": fraction(3, "hex")}
     if curved:
         extra["high_order"] = audit
         max_residual = max(max_residual, audit["max_carrier_residual_over_h"])

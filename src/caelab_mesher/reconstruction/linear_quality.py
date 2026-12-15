@@ -77,6 +77,49 @@ def _det(j):
     return np.sum(np.cross(j[..., 0, :], j[..., 1, :]) * j[..., 2, :], axis=-1)
 
 
+def cell_measures(family, points):
+    """Integrate the actual map. A determinant lower bound is not a volume."""
+    p = points-points[:, :1]
+    if family == "tet4":
+        return _det(p[:, 1:])/6
+    if family == "tri3":
+        return np.linalg.norm(np.cross(p[:, 1], p[:, 2]), axis=1)/2
+    grid = (.5-.5/math.sqrt(3), .5+.5/math.sqrt(3))
+    if family == "wedge6":
+        samples = [(1/3, 1/3, w) for w in grid]
+        weight = .5
+    elif family == "hex8":
+        samples = list(product(grid, repeat=3))
+        weight = 1.
+    elif family in ("pyramid5", "quad4"):
+        samples = [(u, v, 0.) for u, v in product(grid, repeat=2)]
+        weight = 1/3 if family == "pyramid5" else 1.
+    else:
+        raise ValueError("Unsupported linear family")
+    j = np.array([_derivatives(family, *sample) for sample in samples]) @ p[:, None]
+    if family == "quad4":
+        return np.linalg.norm(np.cross(j[:, :, 0], j[:, :, 1]), axis=2).mean(axis=1)
+    return weight*_det(j).mean(axis=1)
+
+
+def sweep_distortion(family, points, quality):
+    """Bound the minimum determinant relative to its mean on the unit reference prism."""
+    if family not in ("hex8", "wedge6"):
+        raise ValueError("Expected swept columns")
+    mean = cell_measures(family, points)*(2 if family == "wedge6" else 1)
+    ratio = np.divide(quality.determinant_lower, mean, out=np.zeros_like(mean), where=mean > 0)
+    corners = points.shape[1]//2
+    layers = points.reshape(len(points), 2, corners, 3)
+    sides = np.linalg.norm(np.roll(layers, -1, axis=2)-layers, axis=3)
+    links = np.linalg.norm(layers[:, 1]-layers[:, 0], axis=2)
+    lengths = np.column_stack((sides.reshape(len(points), -1), links))
+    if (np.any(lengths.max(axis=1) > 100*lengths.min(axis=1))
+            or np.any(quality.sj < .025) or np.any(quality.sicn < .025)
+            or not np.isfinite(ratio).all() or np.any(ratio < .10)):
+        raise ValueError(f"Failed {family} signed quality or determinant distortion")
+    return ratio
+
+
 def _whole_lower(family, p, corner_det):
     """Floating Bernstein lower bound. Nonpositive means invalid or unresolved.
 

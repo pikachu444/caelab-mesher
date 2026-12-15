@@ -1,0 +1,352 @@
+"""Worker-only realization of product charts on the original trimmed supports."""
+from collections import defaultdict
+from itertools import chain
+
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import splu
+
+from ..errors import MesherError
+from ..reconstruction.linear_quality import cell_measures, element_quality, sweep_distortion
+from ..reconstruction.quad_recombination import recombine
+from ..reconstruction.sweep_topology import components, divisions, product_candidates
+from .occ_carriers import _project, face_normals
+
+
+def _locks(support):
+    return {tuple(pair) for pair in support.get("applied_controls", {}).get("protection", {}).get("locked_entities", ())}
+
+
+def plan_sweeps(model, support, sizing, rejected):
+    """Reserve complete interface components. A released component retains its Tet4 skin."""
+    reasons, methods, plans, counts = {}, {}, {}, {}
+    seeds = support.get("applied_controls", {}).get("edge_divisions", {})
+    fixed = {tag: seed["divisions"] for tag, seed in seeds.items()}
+    lengths = support["lengths_rel"]
+    caps = {tag: support.get("entity_caps_rel", {}).get(f"1:{tag}", sizing["h_max_rel"]) for tag in lengths}
+    locked = _locks(support)
+    for group in components(support["regions"]):
+        chosen = {}
+        for tag in group:
+            shell = support["regions"][tag]
+            if str(tag) in rejected:
+                reasons[tag] = rejected[str(tag)]
+            elif ((3, tag) in locked or any((2, abs(face)) in locked for face in shell)
+                  or any((1, abs(e)) in locked and abs(e) not in fixed for f in shell for e in support["trims"][abs(f)])):
+                reasons[tag] = "Protected CAD entity requires the original trace or triangulation"
+            else:
+                candidates = product_candidates(support, tag)
+                if candidates:
+                    chosen[tag] = candidates[0]
+                else:
+                    reasons[tag] = "Non-product shell or incompatible cap loops and linking paths"
+        if len(chosen) == len(group):
+            try:
+                proposed = divisions(chosen.values(), lengths, caps, {**counts, **fixed})
+            except ValueError as exc:
+                reasons.update(dict.fromkeys(group, str(exc)))
+            else:
+                plans.update(chosen)
+                counts.update(proposed)
+                continue
+        for tag in group:
+            reasons.setdefault(tag, "Shared interface requires conformal triangular fallback")
+            methods[tag] = "tet_fallback"
+    for edge, count in counts.items():
+        if edge not in fixed:
+            model.mesh.setTransfiniteCurve(edge, count+1)
+    support["hybrid"] = {"region_strategies": methods, "fallback_reasons": reasons,
+                         "edge_divisions": counts}
+    return plans
+
+
+def _grid_cells(grid):
+    return np.stack((grid[:-1, :-1], grid[:-1, 1:], grid[1:, 1:], grid[1:, :-1]), axis=-1).reshape(-1, 4)
+
+
+def _coons(bottom, top, left, right):
+    """Boolean sum of two opposite-side interpolants, in a local displacement frame."""
+    origin = bottom[0]
+    a, b, c, d = (p-origin for p in (bottom, top, left, right))
+    u = np.linspace(0., 1., len(a))[None, :, None]
+    v = np.linspace(0., 1., len(c))[:, None, None]
+    ruled = (1-v)*a+v*b
+    return origin+ruled+(1-u)*(c[:, None]-ruled[:, :1])+u*(d[:, None]-ruled[:, -1:])
+
+
+def _lift(cells, boundary, points):
+    """Extend each wall displacement by an affine fit plus a harmonic residual."""
+    interior = sorted(set(chain.from_iterable(cells))-set(boundary))
+    if not interior:
+        return interior, lambda values: np.empty((0, 3))
+    ids = interior+boundary
+    slot = {node: i for i, node in enumerate(ids)}
+    edges = {tuple(sorted((slot[a], slot[b]))) for row in cells for a, b in zip(row, row[1:]+row[:1])}
+    a, b = np.array(sorted(edges)).T
+    ref = points(ids)
+    weights = 1/np.linalg.norm(ref[a]-ref[b], axis=1)
+    laplace = coo_matrix((np.r_[weights, weights, -weights, -weights],
+                          (np.r_[a, b, a, b], np.r_[a, b, b, a])), shape=(len(ids),)*2).tocsc()
+    n = len(interior)
+    solve = splu(laplace[:n, :n]).solve
+    origin = ref[n:].mean(axis=0)
+    frame = ref-origin
+    inverse = np.linalg.pinv(frame[n:], rcond=1e-7)
+
+    def extend(values):
+        displacement = values-ref[n:]
+        center = displacement.mean(axis=0)
+        affine = frame @ (inverse @ (displacement-center))+center
+        residual = displacement-affine[n:]
+        return ref[:n]+affine[:n]+solve(-(laplace[:n, n:] @ residual))
+
+    return interior, extend
+
+
+class _Charts:
+    def __init__(self, model, support, sizing, nodes, owners):
+        self.model, self.support, self.sizing = model, support, sizing
+        self.nodes, self.owners = nodes, owners
+        self.next = max(nodes)+1
+        self.blocks = {}
+        self.traces = {}
+        for tag in support["edges"]:
+            lines = model.mesh.getElementsByType(1, tag)[1].reshape(-1, 2)
+            if len(lines):
+                self.traces[tag] = np.r_[lines[:, 0], lines[-1, 1]].astype(int)
+
+    def points(self, ids):
+        return np.array([self.nodes[i] for i in ids])
+
+    def path(self, edges):
+        result = []
+        for e in edges:
+            seq = self.traces[abs(e)][::1 if e > 0 else -1]
+            if result and result[-1] != seq[0]:
+                raise ValueError("Discontinuous CAD trace in product chart")
+            result.extend(seq[int(bool(result)):].tolist())
+        return np.asarray(result, int)
+
+    def add(self, dim, tag, values):
+        pts = values.reshape(-1, 3)
+        if dim == 2 and len(pts):
+            pts, uv = _project(self.model, tag, pts)
+            if self.model.isInside(2, tag, uv, True) != len(pts) or not np.isfinite(pts).all():
+                raise ValueError(f"Product map outside trimmed face {tag}")
+        ids = np.arange(self.next, self.next+len(pts))
+        self.next += len(pts)
+        self.nodes.update(zip(ids.tolist(), pts.tolist()))
+        self.owners.update((i, [dim, tag]) for i in ids.tolist())
+        return ids.reshape(values.shape[:-1])
+
+    def orient(self, face, groups):
+        reverse = None
+        for kind, rows in groups.items():
+            p = self.points(rows.ravel()).reshape(*rows.shape, 3)
+            normal, _ = face_normals(self.model, face, p)
+            area = np.cross(p[:, 1]-p[:, 0], p[:, -1]-p[:, 0])
+            signed = (area*normal).sum(axis=1)
+            if reverse is None:
+                reverse = signed[0] < 0
+            if not np.all(signed < 0 if reverse else signed > 0):
+                raise ValueError(f"Folded product surface {face}")
+            if reverse:
+                groups[kind] = rows[:, ::-1].copy()
+        self.blocks[2, face] = groups
+
+    def recombine(self, face):
+        triangles = self.model.mesh.getElementsByType(2, face)[1].reshape(-1, 3).astype(int)
+        if (2, face) in _locks(self.support) or face in self.support.get("radial_faces", ()):
+            self.blocks[2, face] = {2: triangles}
+            return
+        ids, inverse = np.unique(triangles.ravel(), return_inverse=True)
+        points = self.points(ids)
+        fixed = []
+        for e in set(map(abs, self.support["trims"][face])):
+            if e in self.traces:
+                trace = np.searchsorted(ids, self.traces[e])
+                fixed.extend(zip(trace[:-1], trace[1:]))
+        h = self.support["diameter"]*self.support.get("entity_caps_rel", {}).get(
+            f"2:{face}", self.sizing["h_max_rel"])
+        limit = self.support.get("applied_controls", {}).get("curvature", {}).get(f"2:{face}", {})
+        budget = h*limit.get("chord_over_h", self.sizing["deviation_over_h"])
+
+        def project(values):
+            xyz, uv = _project(self.model, face, values)
+            valid = np.isfinite(xyz).all(axis=1)
+            restored = self.model.getValue(2, face, uv).reshape(-1, 3)
+            valid &= np.linalg.norm(restored-xyz, axis=1) <= min(1e-7*h, budget)
+            if self.model.isInside(2, face, uv, True) != len(values):
+                valid &= [bool(self.model.isInside(2, face, p, True)) for p in uv.reshape(-1, 2)]
+            return xyz, valid
+
+        def witness(centers):
+            xyz, valid = project(centers)
+            uv = self.model.getParametrization(2, face, xyz.ravel())
+            normals = self.model.getNormal(face, uv).reshape(-1, 3)
+            return normals, valid & (np.linalg.norm(xyz-centers, axis=1) <= budget)
+
+        groups = recombine(points, inverse.reshape(-1, 3), fixed, project, witness)
+        self.nodes.update(zip(ids.tolist(), points.tolist()))
+        self.blocks[2, face] = {k: ids[rows] for k, rows in groups.items()}
+
+    def grid(self, face, bottom, top, left, right):
+        if (len(bottom) != len(top) or len(left) != len(right)
+                or (bottom[0], bottom[-1], top[0], top[-1]) != (left[0], right[0], left[-1], right[-1])):
+            raise ValueError(f"Incompatible edge divisions or endpoints on face {face}")
+        grid = np.empty((len(left), len(bottom)), int)
+        grid[0], grid[-1], grid[:, 0], grid[:, -1] = bottom, top, left, right
+        existing = self.blocks.get((2, face))
+        if existing is not None:
+            # Walk strips from the prescribed edge. Never attach by nearest spatial node.
+            if set(existing) != {3} or len(existing[3]) != (len(left)-1)*(len(bottom)-1):
+                raise ValueError("Incompatible shared interface chart")
+            opposite = {}
+            for row in existing[3].tolist():
+                for i, a in enumerate(row):
+                    opposite[a, row[(i+1) % 4]] = row[i-1], row[i-2]
+            reverse = tuple(bottom[:2]) not in opposite
+            for j in range(1, len(left)):
+                for i, (a, b) in enumerate(zip(grid[j-1], grid[j-1, 1:])):
+                    pair = opposite.get((b, a) if reverse else (a, b))
+                    if pair is None:
+                        raise ValueError("Shared face strip ends inside a wall")
+                    c, d = pair[::-1] if reverse else pair
+                    if grid[j, i] != c or (i == len(bottom)-2 and d != right[j]):
+                        raise ValueError("Inconsistent shared wall strip")
+                    grid[j, i+1] = d
+            if not np.array_equal(grid[-1], top):
+                raise ValueError("Mismatched target trace on a shared wall")
+        else:
+            chart = _coons(*(self.points(row) for row in (bottom, top, left, right)))
+            grid[1:-1, 1:-1] = self.add(2, face, chart[1:-1, 1:-1])
+            self.orient(face, {3: _grid_cells(grid)})
+        return grid
+
+    def sweep(self, tag, plan):
+        if not plan.sides and (2, plan.target) in self.blocks and (2, plan.source) not in self.blocks:
+            plan = plan.reversed()
+        columns = {}
+        for wall in plan.walls:
+            grid = self.grid(wall.face, *(self.path(p) for p in (wall.bottom, wall.top, wall.left, wall.right)))
+            for column in grid.T:
+                if not np.array_equal(columns.setdefault(column[0], column), column):
+                    raise ValueError("Inconsistent linking paths")
+        layers = len(next(iter(columns.values())))
+        if any(len(col) != layers for col in columns.values()):
+            raise ValueError("Incompatible linking path divisions")
+        if plan.sides:
+            a, b, c, d = [self.path(path) for path in plan.sides]
+            sides = [np.stack([columns[i] for i in side]) for side in (a, c[::-1], d[::-1], b)]
+            grids = []
+            for j in range(layers):
+                rim = [side[:, j] for side in sides]
+                if j in (0, layers-1):
+                    grid = self.grid(plan.source if j == 0 else plan.target, *rim)
+                else:
+                    grid = np.empty((len(d), len(a)), int)
+                    grid[0], grid[-1], grid[:, 0], grid[:, -1] = rim
+                    chart = _coons(*(self.points(row) for row in rim))
+                    grid[1:-1, 1:-1] = self.add(3, tag, chart[1:-1, 1:-1])
+                grids.append(grid)
+            columns.update(zip(grids[0].ravel(), np.stack(grids, axis=-1).reshape(-1, layers)))
+        else:
+            if (2, plan.source) not in self.blocks:
+                self.recombine(plan.source)
+            source = self.blocks[2, plan.source]
+            boundary = sorted(columns)
+            interior, lift = _lift([r for rows in source.values() for r in rows.tolist()], boundary, self.points)
+            if (2, plan.target) in self.blocks:
+                raise ValueError("Incompatible independent target cap charts")
+            levels = [interior]
+            for j in range(1, layers):
+                values = lift(self.points([columns[i][j] for i in boundary]))
+                owner = (2, plan.target) if j == layers-1 else (3, tag)
+                levels.append(self.add(*owner, values))
+            columns.update(zip(interior, np.array(levels).T))
+            self.orient(plan.target, {k: np.array([[columns[v][-1] for v in row] for row in rows])
+                                      for k, rows in source.items()})
+        groups = {}
+        volume = 0.
+        for kind, rows in self.blocks[2, plan.source].items():
+            family = "hex8" if kind == 3 else "wedge6"
+            stack = np.array([[columns[v] for v in row] for row in rows]).transpose(2, 0, 1)
+            cells = np.concatenate((stack[:-1], stack[1:]), axis=2).reshape(-1, rows.shape[1]*2)
+            p = self.points(cells.ravel()).reshape(*cells.shape, 3)
+            if np.linalg.det(p[0, [1, rows.shape[1]-1, rows.shape[1]]]-p[0, 0]) < 0:
+                cells = cells.reshape(len(cells), 2, -1)[:, :, ::-1].reshape(cells.shape)
+                p = self.points(cells.ravel()).reshape(*cells.shape, 3)
+            quality = element_quality(family, p)
+            sweep_distortion(family, p, quality)
+            measure = cell_measures(family, p)
+            groups[5 if kind == 3 else 6] = cells
+            volume += measure.sum()
+        if abs(volume/self.support["volumes"][tag]-1) > .005:
+            raise ValueError(f"Linear swept volume outside CAD budget on region {tag}")
+        self.blocks[3, tag] = groups
+        self.support["hybrid"]["region_strategies"][tag] = "swept_hex" if 5 in groups else "swept_wedge"
+
+    def check_skin(self, face):
+        cap = self.support.get("entity_caps_rel", {}).get(f"2:{face}", self.sizing["h_max_rel"])
+        h = cap*self.support["diameter"]
+        limit = self.support.get("applied_controls", {}).get("curvature", {}).get(f"2:{face}", {})
+        budget = h*limit.get("chord_over_h", self.sizing["deviation_over_h"])
+        area = 0.
+        for kind, rows in self.blocks[2, face].items():
+            family = "quad4" if kind == 3 else "tri3"
+            p = self.points(rows.ravel()).reshape(*rows.shape, 3)
+            normal, centers = face_normals(self.model, face, p)
+            quality = element_quality(family, p, normal=normal)
+            if (np.min(quality.determinant_lower) <= 0 or np.min(quality.sj) < .025
+                    or np.min(quality.sicn) < .025
+                    or np.max(np.linalg.norm(centers-p.mean(axis=1), axis=1)) > budget):
+                raise ValueError(f"Surface quality or deviation failed on swept face {face}")
+            area += cell_measures(family, p).sum()
+        if abs(area/self.support["areas"][face]-1) > .005:
+            raise ValueError(f"Linear surface area outside CAD budget on swept face {face}")
+
+    def install(self):
+        """Replace only complete patches, removing unused interior nodes as well as cells."""
+        sdk = self.model.mesh
+        first = int(sdk.getMaxElementTag())+1
+        sdk.clear(sorted(self.blocks, reverse=True))
+        used = {v for groups in self.blocks.values() for rows in groups.values() for v in rows.ravel().tolist()}
+        classified = defaultdict(list)
+        for node, owner in list(self.owners.items()):
+            key = tuple(owner)
+            if key not in self.blocks:
+                continue
+            if node not in used:
+                del self.nodes[node], self.owners[node]
+            else:
+                classified[key].append(node)
+        for (dim, tag), ids in classified.items():
+            sdk.addNodes(dim, tag, ids, self.points(ids).ravel())
+        for (_, tag), groups in sorted(self.blocks.items()):
+            for kind, rows in sorted(groups.items()):
+                sdk.addElementsByType(tag, kind, np.arange(first, first+len(rows)), rows.ravel())
+                first += len(rows)
+
+
+def build_hybrid(model, nodes, owners, support, sizing, plans, dimension):
+    charts = _Charts(model, support, sizing, nodes, owners)
+    if dimension == 2:
+        strategies = {}
+        for face in support["areas"]:
+            charts.recombine(face)
+            strategies[face] = "quad_recombined" if 3 in charts.blocks[2, face] else "tri_retained"
+        support["hybrid"] = {"region_strategies": strategies, "fallback_reasons": {}}
+    else:
+        for group in components(support["regions"]):
+            if group[0] not in plans:
+                continue
+            try:
+                for tag in group:
+                    charts.sweep(tag, plans[tag])
+                for face in sorted({abs(f) for tag in group for f in support["regions"][tag]}):
+                    charts.check_skin(face)
+            except (ValueError, RuntimeError) as exc:
+                raise MesherError("sweep_rejected", f"Sweep certification failed: {exc}",
+                                  {"regions": list(map(str, group))}) from exc
+    if charts.blocks:
+        charts.install()

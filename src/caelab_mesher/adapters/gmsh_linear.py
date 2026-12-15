@@ -1,4 +1,4 @@
-"""Worker-only simplex generation on OCC supports and exact polygonal charts."""
+"""Worker-only conformal generation on OCC supports and exact polygonal charts."""
 import math
 from pathlib import Path
 
@@ -14,7 +14,8 @@ from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
 from .linear_controls import apply_seeds, resolve_controls
 from .occ_fans import mesh_fans
-from .quadratic_elevation import elevate
+from .occ_sweep import build_hybrid, plan_sweeps
+from .quadratic_elevation import ELEVATION, elevate
 from .occ_carriers import (
     acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
     projection_witnesses, samples,
@@ -36,7 +37,7 @@ def _basis(p):
     return np.stack((first, np.cross(third, first), third))
 
 
-def _chart(model, dimension, sizing, controls=None):
+def _chart(model, dimension, sizing, controls=None, *, sweep=False):
     tags = [[int(t) for _, t in model.getEntities(d)] for d in range(4)]
     vertices, edges, faces, solids = tags
     if not faces or (dimension == 3 and not solids):
@@ -89,6 +90,8 @@ def _chart(model, dimension, sizing, controls=None):
                "areas": dict(zip(faces, areas)), "centers": dict(zip(faces, centers)),
                "normals": normals, "regions": owners,
                "volumes": {t: model.occ.getMass(3, t) for t in solids}}
+    if sweep:
+        support["lengths_rel"] = {t: model.occ.getMass(1, t)/norm.diameter for t in edges}
     support["sectors"] = acute_sectors(model, support)
     if controls is not None:
         resolve_controls(model, support, norm, controls)
@@ -142,9 +145,9 @@ def _restore(model, source, norm, frame, support):
     for dim, tag, _, _, (types, groups, connectivity) in entities:
         for typ, ids, conn in zip(types, groups, connectivity):
             if dim == 2:
-                if typ != 2:
+                if typ not in (2, 3):
                     raise ValueError("Unexpected surface family")
-                rows = conn.reshape(-1, 3)
+                rows = conn.reshape(-1, int(typ)+1)
                 oriented = oriented_triangles(model, tag, rows, nodes)
                 conn = oriented.ravel()
             model.mesh.addElementsByType(tag, typ, ids, conn)
@@ -230,8 +233,11 @@ def _canonical_coefficients(path):
     path.write_text("\n".join(lines)+"\n", encoding="ascii")
 
 
-def _stage4(model, controls):
+def _stage4(model, controls, swept=()):
     """Optimize in the intrinsic chart. Only volume blocks and free nodes can change."""
+    regions_to_fill = [tag for _, tag in sorted(model.getEntities(3)) if tag not in swept]
+    if not regions_to_fill:
+        return {"tetrahedra_before": 0, "tetrahedra_after": 0}
     sdk = model.mesh
     ids, coordinates, _ = sdk.getNodes()
     order = np.argsort(ids)
@@ -245,14 +251,15 @@ def _stage4(model, controls):
         return indices
 
     blocks, regions, element_tags = [], [], []
-    for _, tag in sorted(model.getEntities(3)):
+    for tag in regions_to_fill:
         types, groups, connectivity = sdk.getElements(3, tag)
         if list(types) != [4] or not len(groups[0]):
             raise ValueError("Expected normalized Tet4 coverage")
         blocks.append(local(connectivity[0]).reshape(-1, 4))
         regions.append(np.full(len(groups[0]), tag, dtype=np.int64))
         element_tags.extend(groups[0].tolist())
-    skin = local(sdk.getElementsByType(2)[1]).reshape(-1, 3)
+    skin_faces = {abs(f) for tag in regions_to_fill for _, f in model.getBoundary([(3, tag)], combined=False)}
+    skin = local(np.concatenate([sdk.getElementsByType(2, f)[1] for f in sorted(skin_faces)])).reshape(-1, 3)
     locks = set()
     if controls and controls.protection:
         for dim, tag in controls.protection.locked_entities:
@@ -272,10 +279,10 @@ def _stage4(model, controls):
         if extra > 0:
             first = int(sdk.getMaxElementTag())+1
             element_tags.extend(range(first, first+extra))
-        for _, tag in sorted(model.getEntities(3)):
+        for tag in regions_to_fill:
             sdk.removeElements(3, tag)
         offset = 0
-        for _, tag in sorted(model.getEntities(3)):
+        for tag in regions_to_fill:
             cells = mesh.tetrahedra[mesh.region_ids == tag]
             sdk.addElementsByType(tag, 4, element_tags[offset:offset+len(cells)], tags[cells].ravel())
             offset += len(cells)
@@ -297,7 +304,10 @@ def generate_linear(gmsh, request, preparation):
         controls = MeshControls.from_dict(request["controls"]) if "controls" in request else None
     except ValueError as exc:
         raise MesherError("invalid_request", str(exc)) from exc
-    norm, frame, support, curvature = _chart(model, dimension, sizing, controls)
+    strategy = request.get("strategy", "auto")
+    sweep = strategy == "hex-dominant"
+    hybrid = sweep or strategy == "quad-dominant"
+    norm, frame, support, curvature = _chart(model, dimension, sizing, controls, sweep=sweep)
     h = sizing_envelope(sizing["h_max_rel"], h_min=sizing["h_min_rel"])
     optimization = {"Mesh.Optimize": 1, "Mesh.OptimizeNetgen": 0, "Mesh.OptimizeThreshold": .5}
     for option, value in optimization.items():
@@ -310,39 +320,53 @@ def generate_linear(gmsh, request, preparation):
     if curvature or (controls and controls.entity_sizing):
         lower = configure_sizing(gmsh, support, sizing, curvature, controls)
     fixed = apply_seeds(model, support)
-    if curvature:
-        mesh_fans(gmsh, support, sizing, lower)
-    grade_acute_traces(model, support["sectors"], fixed)
-    model.mesh.generate(dimension)
-    if dimension == 3 and support.get("radial_faces"):
-        # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
-        # Revisit the volume cavities with the same fixed-boundary optimizer.
-        optimization["volume_iterations"] = 3
-        model.mesh.optimize("", niter=optimization["volume_iterations"])
-    if dimension == 3:
-        optimization["stage4"] = _stage4(model, controls)
-    quality = inspect_mesh_quality(gmsh)
-    if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
-        raise ValueError("Nonpositive SDK quality on normalized mesh")
-    nodes, owners = _restore(model, source, norm, frame, support)
-    witnesses = projection_witnesses(model, nodes, support) if curvature else None
-    support["wedges"] = planar_wedges(model, length=norm.diameter) if dimension == 3 else []
-    quadratic = request.get("order", 1) == 2
-    elevation = None
-    if quadratic:
-        elevation = elevate(model, nodes, owners, support, witnesses, dimension,
-                            norm.diameter*sizing["h_max_rel"])
+    plans = plan_sweeps(model, support, sizing, request.get("fallback", {})) if sweep else {}
+    try:
+        if curvature:
+            mesh_fans(gmsh, support, sizing, lower)
+        grade_acute_traces(model, support["sectors"], fixed)
+        model.mesh.generate(2 if sweep and len(plans) == len(support["regions"]) else dimension)
+        if dimension == 3 and support.get("radial_faces"):
+            # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
+            # Revisit the volume cavities with the same fixed-boundary optimizer.
+            optimization["volume_iterations"] = 3
+            model.mesh.optimize("", niter=optimization["volume_iterations"])
+        if dimension == 3:
+            optimization["stage4"] = _stage4(model, controls, plans)
+        if not hybrid:
+            quality = inspect_mesh_quality(gmsh)
+        quadratic = request.get("order", 1) == 2
+        nodes, owners = _restore(model, source, norm, frame, support)
+        if hybrid:
+            build_hybrid(model, nodes, owners, support, sizing, plans, dimension)
+            quality = inspect_mesh_quality(gmsh)
+        if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
+            raise ValueError("Nonpositive SDK quality on mesh")
+        witnesses = projection_witnesses(model, nodes, support) if curvature else None
+        support["wedges"] = planar_wedges(model, length=norm.diameter) if dimension == 3 else []
+        elevation = None
+        if quadratic:
+            elevation = elevate(model, nodes, owners, support, witnesses, dimension,
+                                norm.diameter*sizing["h_max_rel"])
+    except Exception as exc:
+        # Gmsh reports OCC and mesh failures as bare Exception. Do not turn
+        # input, resource, programming or cancellation errors into a retry.
+        if not plans or (type(exc) is not Exception and not isinstance(exc, (ValueError, RuntimeError))):
+            raise
+        raise MesherError("sweep_rejected", f"Sweep certification failed: {exc}",
+                          {"regions": list(map(str, plans))}) from exc
     blocks = []
+    allowed = {value[0] for value in ELEVATION.values()} if quadratic else {*ELEVATION, 7}
     for d in range(1, dimension+1):
         for _, tag in model.getEntities(d):
             types, groups, connectivity = model.mesh.getElements(d, tag)
             if d == 1 and tag in support["collapsed"] and not len(types):
                 continue
-            expected = (15, 8, 9, 11) if quadratic else (15, 1, 2, 4)
-            if list(types) != [expected[d]] or not len(groups[0]):
-                raise ValueError(f"Missing simplex coverage on entity {(d, tag)}")
-            blocks.append({"dimension": d, "entity_tag": tag, "ids": groups[0].tolist(),
-                           "connectivity": connectivity[0].reshape(len(groups[0]), -1).tolist()})
+            if not len(types) or not set(types) <= allowed or not all(len(ids) for ids in groups):
+                raise ValueError(f"Missing or invalid coverage on entity {(d, tag)}")
+            for kind, ids, rows in zip(types, groups, connectivity):
+                blocks.append({"dimension": d, "entity_tag": tag, "element_type": int(kind),
+                               "ids": ids.tolist(), "connectivity": rows.reshape(len(ids), -1).tolist()})
     gmsh.write(str(Path(request["output_dir"]) / "mesh.msh"))
     return {"schema_version": 1, "backend": {"name": "gmsh", "version": gmsh.__version__, "threads": 1},
             "support": support, "preparation": preparation, "sdk_quality": quality,
