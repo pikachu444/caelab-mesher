@@ -6,81 +6,12 @@ from .linear_skin_guard import (
     changed_skin_nonadjacent_clearance,
     triangle_separating_axis,
 )
-from .native.tet_penalty import assembled_penalty
+from .tet_optimizer import _area_gradient, _contact_penalty, _cross, _sphere_step
 from .tet_seed_smoothing import tet_quality
 from .tet_tolerance_repair import _inside_reference_ball
 from .tet_topology_repair import _connectivity, _quality_and_volume
 
 FLOORS = np.array([.025, .08])
-
-
-def _cross(t):
-    return np.cross(t[:, 1]-t[:, 0], t[:, 2]-t[:, 0])
-
-
-def _area_gradient(points, faces, normals, target):
-    """Penalty for approaching a fold relative to an original oriented skin."""
-    tri = points[faces]
-    deficit = np.minimum((_cross(tri)*normals).sum(axis=1)/target - 1., 0.)
-    active = deficit < 0
-    grad = np.zeros_like(points)
-    for i in range(3):
-        side = tri[active, (i+1) % 3] - tri[active, (i+2) % 3]
-        local = np.cross(side, normals[active]) * (deficit[active]/target[active])[:, None]
-        np.add.at(grad, faces[active, i], local)
-    return .5 * (deficit @ deficit), grad
-
-
-def _contact_penalty(points, gradient, a, b, axes, targets, weight):
-    """Separate all nine vertex projections per pair, accumulating shared nodes."""
-    delta = points[a][:, :, None] - points[b][:, None, :]
-    distances = np.einsum("nijk,nk->nij", delta, axes)
-    deficit = np.minimum(distances - targets[:, None, None], 0.)
-    np.add.at(gradient, a, deficit.sum(2)[:, :, None] * axes[:, None, :] * weight)
-    np.add.at(gradient, b, -deficit.sum(1)[:, :, None] * axes[:, None, :] * weight)
-    return .5 * (deficit * deficit).sum() * weight
-
-
-def _sphere_step(origin, local, cells, faces, variables, boundary, radius, *, contacts=None):
-    """Use the full ball on difficult stars and constrain projected areas."""
-    from scipy.optimize import minimize
-    normals = _cross(origin[faces])
-    area = np.linalg.norm(normals, axis=1)
-    if np.any(area <= 0):
-        raise ValueError("Cannot preserve a degenerate reference triangle")
-    normals /= area[:, None]
-    if contacts is None:
-        limits = (.0258, .082)
-        area_target = .14 * area
-        margin = .99999
-        options = {"maxiter": 350, "ftol": 1.e-14}
-    else:
-        limits = (.0256, .081)
-        area_target = .06 * area
-        margin = .999988
-        options = {"maxiter": 1400, "ftol": 1.e-16, "gtol": 1.e-9}
-
-    def objective(z):
-        delta = z.reshape(-1, 3)
-        length = np.linalg.norm(delta, axis=1)
-        scale = np.ones(len(delta))
-        scale[boundary] = np.maximum(1., length[boundary]/(radius * margin))
-        local[variables] = origin[variables] + delta/scale[:, None]
-        loss, grad = assembled_penalty(local, cells, *limits)
-        extra, derivative = _area_gradient(local, faces, normals, area_target)
-        loss += extra
-        grad += derivative
-        if contacts is not None:
-            loss += _contact_penalty(local, grad, *contacts)
-        g = grad[variables]
-        projected = scale > 1.
-        direction = delta[projected]/length[projected, None]
-        g[projected] -= direction * (g[projected]*direction).sum(axis=1)[:, None]
-        return loss, (g/scale[:, None]).ravel()
-
-    initial = (local[variables]-origin[variables]).ravel()
-    result = minimize(objective, initial, jac=True, method='L-BFGS-B', options=options)
-    objective(result.x)
 
 
 def propose(points, tet, skin, frozen, radius):

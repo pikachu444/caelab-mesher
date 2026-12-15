@@ -48,10 +48,17 @@ def install_reference(model, points, cells, split_nodes, protected):
         if dim not in (1, 2):
             raise ValueError('Unexpected reference relocation')
         owners[i] = (dim, tag)
+    edge_scale = np.full(len(points), np.inf)
+    for j in range(3):
+        left, right = skin[:, j], skin[:, (j+1) % 3]
+        length = np.linalg.norm(points[left]-points[right], axis=1)
+        np.minimum.at(edge_scale, left, length)
+        np.minimum.at(edge_scale, right, length)
     for i, (dim, tag) in owners.items():
         params = model.getParametrization(dim, tag, points[i])
         if (model.isInside(dim, tag, params, True) != 1 or
-                np.linalg.norm(model.getValue(dim, tag, params)-points[i]) > 1.e-9):
+                not 0 < edge_scale[i] < np.inf or
+                np.linalg.norm(model.getValue(dim, tag, params)-points[i]) > 1.e-9*edge_scale[i]):
             raise ValueError('Reference relocation lies outside CAD trim')
         if i < len(original):
             mesh.setNode(int(ids[i]), points[i], params)

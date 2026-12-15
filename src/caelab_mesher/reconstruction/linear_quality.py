@@ -100,13 +100,14 @@ def _whole_lower(family, p, corner_det):
     return coeff.reshape(len(p), -1).min(axis=1)
 
 
-def element_quality(family, points, *, normal=None, report_singular=False):
+def element_quality(family, points, *, normal=None, report_singular=False, singular_value=0.):
     """Evaluate one cell or a batch (n, vertices, 3). Surfaces need an oriented normal.
 
     Return per-cell minima, individual samples and a whole-cell determinant
     bound in the supplied coordinates. Negative scores retain their sign.
     For diagnostics only, report_singular maps undefined ratios to zero
     so a collapsed cell can be reported alongside its valid neighbours.
+    Legacy trial constraints can request a negative singular_value instead.
     """
     family = family.lower()
     if family not in _IDEAL:
@@ -151,6 +152,9 @@ def element_quality(family, points, *, normal=None, report_singular=False):
             or not all(np.isfinite(x).all() for x in (denominator, numerator, sj, det))):
         raise ValueError("Singular or nonfinite quality denominator")
     sicn = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0)
+    if report_singular and singular_value != 0.:
+        sj[np.any(lengths[..., 0] == 0, axis=-1)] = singular_value
+        sicn[denominator == 0] = singular_value
     lower = _whole_lower(family, p, det[:, :count])
     return Quality(sj[:, :count], sicn, sj.min(axis=1), sicn.min(axis=1), lower)
 
@@ -179,3 +183,47 @@ def corner_attainment(score, limit: CornerLimit | None = None, *, target=.025):
     limited = ceiling < target
     return {"passed": score >= (.8*ceiling if limited else target), "limited": limited,
             "raw": score, "ceiling": ceiling, "attainment": score/ceiling}
+
+
+def tet_trial_quality(points, *, corners=False):
+    """Legacy signed trial arrays. Undefined ratios fail even a zero floor."""
+    p = np.asarray(points, float)
+    if p.ndim != 3 or p.shape[1:] != (4, 3):
+        raise ValueError("Expected Nx4x3 tetrahedral coordinates")
+    result = np.full((len(p), 5 if corners else 2), -1.)
+    valid = np.isfinite(p).all(axis=(1, 2))
+    if valid.any():
+        q = element_quality("tet4", p[valid], report_singular=True, singular_value=-1.)
+        result[valid] = np.column_stack((q.corner_sj if corners else q.sj, q.sicn))
+    return result
+
+
+def fixed_facet_sicn_bounds(points, triangles):
+    """Sharp Tet4 SICN ceiling over all possible opposite vertices.
+
+    For singular values a,b of the equilateral facet map, the best column
+    is normal with length sqrt(a*b). With q = 2ab/(a²+b²) from the common
+    triangle evaluator, the ceiling 3ab/(a²+b²+ab) equals 3q/(2+q).
+    Collapsed facets have ceiling zero. This is only a necessary condition.
+    """
+    xyz = np.asarray(points, float)
+    tri = np.asarray(triangles)
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(xyz).all():
+        raise ValueError("Expected finite 3D coordinates")
+    if tri.ndim != 2 or tri.shape[1] != 3 or tri.dtype.kind not in "iu":
+        raise ValueError("Expected integer triangular connectivity")
+    if len(tri) and (tri.min() < 0 or tri.max() >= len(xyz)):
+        raise ValueError("Boundary triangle references missing nodes")
+    result = np.zeros(len(tri))
+    for first in range(0, len(tri), 16384):
+        rows = slice(first, first+16384)
+        p = xyz[tri[rows]]
+        p -= p[:, :1]
+        h = np.linalg.norm(p, axis=2).max(1)
+        np.divide(p, h[:, None, None], out=p, where=h[:, None, None] > 0)
+        normal = np.cross(p[:, 1], p[:, 2])
+        valid = np.linalg.norm(normal, axis=1) > 0
+        if valid.any():
+            q = element_quality("tri3", p[valid], normal=normal[valid]).sicn
+            result[rows][valid] = 3*q/(2+q)
+    return result

@@ -461,7 +461,10 @@ def _retry_tangent_trims(source, output, report, tolerance):
 def build(source, output, *, reference_cad=None, netgen_size=None, netgen_python=None, gmsh_size=None,
           resume_gmsh_size=None, reuse_placed_seed=None,
           seed_timeout=None, netgen_sizing="auto", audit_rejected_seed=False,
-          storage_mode="auto", preview_output=None, boundary_tolerance_mm=0., defer_stream_audit=False):
+          storage_mode="auto", preview_output=None, boundary_tolerance_mm=0., defer_stream_audit=False,
+          allow_two_face_template=False):
+    if type(allow_two_face_template) is not bool:
+        raise ValueError("Expected a boolean two-face compatibility flag")
     is_checkpoint = source.suffix.lower() in {".npz", ".msh"}
     if source.suffix.lower() not in {".step", ".stp", ".brep", ".npz", ".msh"} or not source.is_file():
         raise ValueError("Expected a STEP, BREP or bound Tet4 NPZ/MSH input")
@@ -610,9 +613,15 @@ def build(source, output, *, reference_cad=None, netgen_size=None, netgen_python
                     if 4 not in gmsh.model.mesh.getElementTypes(3):
                         raise ValueError("No Tet4 seed elements")
                 except Exception as error:  # Gmsh can fail during boundary recovery.
+                    if isinstance(error, (InterruptedError, TimeoutError, MemoryError)):
+                        raise
+                    if not allow_two_face_template:
+                        report["seed_failure"] = dict(
+                            code="boundary_refinement_required", cause=str(error),
+                            next_stage="edge_or_surface_refinement")
+                        raise ValueError(f"Tet4 seed failed. Refine CAD edges or surface facets. {error}") from error
                     from .gmsh_two_face import eligible, recover
-
-                    if isinstance(error, (InterruptedError, TimeoutError, MemoryError)) or not eligible(gmsh.model):
+                    if not eligible(gmsh.model):
                         raise
                     state = dict(initial_error=str(error))
                     report.update(stage="sweeping_two_face_sections", two_face_sweep=state)
@@ -737,6 +746,8 @@ def main():
                         help="Auto retries surface failures or diagnosed boundary/connectivity quality issues within one budget")
     parser.add_argument("--audit-rejected-seed", action="store_true",
                         help="Subdivide and audit even when parent Tet4 SICN already precludes acceptance")
+    parser.add_argument("--allow-two-face-template", action="store_true",
+                        help="Allow legacy two-face replay after a failed Gmsh seed")
     parser.add_argument("--storage-mode", choices=("auto", "native", "stream"), default="auto")
     parser.add_argument("--boundary-tolerance-mm", type=float, default=0.,
                         help="Opt in to bounded CAD curve-node movement; default 0 preserves the original boundary policy")
@@ -754,6 +765,7 @@ def main():
         seed_timeout=args.seed_timeout,
         netgen_sizing=args.netgen_sizing,
         audit_rejected_seed=args.audit_rejected_seed,
+        allow_two_face_template=args.allow_two_face_template,
         storage_mode=args.storage_mode,
         preview_output=args.preview_output,
         boundary_tolerance_mm=args.boundary_tolerance_mm,

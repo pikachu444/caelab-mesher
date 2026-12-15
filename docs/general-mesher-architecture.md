@@ -40,18 +40,30 @@ One primary class per file makes the counts reproducible from the register. **I*
 - `adapters/gmsh_assembly_map.py` `_same` and `_match_edges` L37–53 combine an absolute $10^{-8}$ with a term proportional to the world coordinate. Translation changes membership. `adapters/hybrid_hex_core_worker.py` `_certified_cores` L417–434 uses the longest axis-aligned span, an absolute $10^{-7}$ floor and a world lattice. Even `hybrid_core_frames.py` `_frames` includes the identity basis among fitted candidates. `tet_cavity_repair.py` L35 and `tet_seed_smoothing.py` L152 break severity ties by XYZ before a 32-star cutoff.
 - Reference `defeature.py` `bounded_repair` L112 uses $\max(10^{-8},10^{-7}h)$ and `trim_sag.py` `project_trim_midsides` L52 uses $4\max(2\cdot10^{-6},10^{-6}\ell)$. `residual_surface.py` L157, 302 tests extent against absolute world position. `ported_sections.py` L71–82 derives a local frame but scales tolerance with a world bounding-box diagonal. A conservative box search is fine if its final predicate is invariant and it cannot discard a valid candidate.
 
-### The improvement paths already share some mathematics
+### Phase 2 consolidation of the nine repair passes
 
-The exact filename census is eight files in `reconstruction` and one in `adapters`. The following groups account for all nine. Preserve each operator's preconditions while removing duplicated scheduling and acceptance logic.
+The register below still describes the original snapshot. This table records
+the current implementation. The nine names count eight reconstruction files
+and one adapter. Seed smoothing and star fill are supporting entry points.
 
-| Existing entry points | Shared work and remaining split |
+| Pass | Owner and current decision |
 |---|---|
-| `tet_topology_repair.py` `repair_three_to_two`, `tet_face_repair.py` `repair_two_to_three`, `tet_edge_ring_repair.py` `repair_edge_rings` | The first supplies `_complex`, `_skin_incidence`, `_quality_and_volume` and `_oriented_boundary`. Each path still constructs owners or stars (L206–229, L55–68, L124–151 respectively) and rechecks trial shells and scores. Ring degree $n$ gives $n\to2(n-2)$ cells, including $4\to4$. |
-| `tet_batch_repair.py` `batch_proposal`, `tet_joint_repair.py` `repair_joint_stars`, `adapters/tet_cavity_repair.py` `repair_tet_stars` | Batch and joint share `_penalty`. The adapter rescans incident cells and invokes `tet_seed_smoothing.py` `_star_position`. Its `tet_quality` and `tet_corner_quality` L23–57 repeat the signed formulas in `tet_topology_repair.py` L124–145, with different invalid-trial behavior. Keep one evaluator with separate trial and admission policies. |
-| `tet_complex_repair.py` `PairedPatch` and `tet_tolerance_repair.py` `repair_tet_boundary_tolerance` | Move paired insert/flip/split/slide and displacement limits into one transaction. A displacement ball alone cannot certify membership of a trim. |
-| `tet_seed_repair.py` `diagnose_seed_boundary` and `plan_boundary_edge_retry` | Route fixed-facet infeasibility to the edge discretizer. A fixed boundary may make interior relocation futile. |
+| `tet_topology_repair.repair_three_to_two` | B1. A closed degree-three link uses a revisioned 3→2 proposal and preserves both minima and the labelled shell. |
+| `tet_face_repair.repair_two_to_three` | B1. Two opposite uses of an unlocked face can introduce an unowned diagonal. |
+| `tet_edge_ring_repair.repair_edge_rings` | B1. The complex enumerates degree 4–7 link triangulations and commits a passing replacement. |
+| `tet_batch_repair.batch_proposal` | B2. Color complete incident cell sets, solve each star, then commit compatible moves together. Keep a fixed-skin fallback if CAD checks fail. |
+| `tet_joint_repair.repair_joint_stars` | B2. Group deficient cells by vertex incidence. Solve the union of all affected stars with chart Jacobians, trim tests, volume and clearance checks. |
+| `adapters/tet_cavity_repair.repair_tet_stars` | B2. Map sorted SDK tags to stable indices. Only free, volume-classified nodes can move. Write back accepted coordinates. |
+| `tet_complex_repair.PairedPatch` | B2. Insert, flip, split or slide with one connectivity and separate reference and trial coordinates. Artificial cuts stay fixed. |
+| `tet_tolerance_repair.repair_tet_boundary_tolerance` | B2. Work on a private complex with a frozen reference. Return the input on failed quality, displacement, trim distance, orientation or clearance checks. |
+| `tet_seed_repair.diagnose_seed_boundary` and `plan_boundary_edge_retry` | B2. The common triangle metric bounds the best possible Tet4. Return facet and original curve IDs to Stage 1–2, respecting locked partitions. |
 
-`adapters/gmsh_joint_repair.py` `repair_attached` L282–299 already orders cusp grading, independent and joint moves, inverse flips, star fill, ring edits and face flips. Move the ordering decision out of the SDK. Reference `front_opt.py` `_stars` and `order2.py` `_repair_midside_stars` show the same incidence drift across element orders. In contrast, `interfaces.py` `SeedConstraints`, `shell_orientation.py` `orient_shell` and `tet_fill.py` `_validate_skin` illustrate transferable constraints, nesting and facet checks.
+`tet_seed_smoothing.repair_seed_interior` and the SDK adapter share a
+fixed-skin scheduler. `tet_star_fill.fill_edge_stars` uses the insertion
+transaction and can test subsequent coupled trials after a rejected step.
+`tet_optimizer.repair_schedule` orders the attached worker's grading,
+independent stars, joint moves and topology edits, including checkpoint replay.
+The SDK adapter supplies CAD callbacks, checks saved data and owns publication.
 
 ### Complete Python register
 
@@ -631,9 +643,87 @@ delivers the Tet4 engine primitives for [GEN-03 Part 2](https://github.com/pikac
   The largest absolute SJ and SICN quantile drifts were 0.000943 and 0.000509
   respectively (rounded up). The limits in Section 3 are unchanged.
 
-PR-B2 still owns the other five repair passes, seed scheduling and template
-quarantine. Global intersection certification and general constrained
-remeshing remain open. The full Phase 2 exit plan follows.
+**Phase 2 complete with GEN-04 PR-B2.** All nine entry points in Section 1
+delegate to the common implementation. This closes the Tet4 engine work for
+[GEN-03](https://github.com/pikachu444/caelab-mesher/issues/7). Global
+intersection certification, arbitrary constrained remeshing, continuous CAD
+bounds and the release percentiles remain open.
+
+**Numerical contracts.** The fixed-facet ceiling is $3q/(2+q)$ for the
+equilateral-reference triangle SICN $q=2ab/(a^2+b^2)$, with $a,b$ the map's
+singular values. A collapsed facet gives zero. The signed trial adapters keep
+the old two- and five-column arrays, including −1 for undefined ratios.
+The diagnostic evaluator still defaults to zero for an undefined ratio.
+Only strict finite positive determinants enter an accepted mesh.
+
+A color conflicts on incident cell rows and moving vertices. Normalize a
+star's worst score by its floors. For ordering only, tie scores within
+$10^{-7}$ of each group's lowest ratio, then sort by canonical cell keys or
+stable node IDs before the 32-star cut. Admission uses unrounded scores.
+The positive solve uses the Stage 4 barrier. A threshold objective remains
+available when that step misses a constraint. The bounded displacement solve
+uses a frozen median edge length $h$ and the requested radius divided by $h$.
+It also checks stored physical distances against the original explicit cap.
+The fixed-skin seed API still requires positive input. The volume adapter
+can first untangle an inverted star, with all affected determinants checked
+before writeback. The common maximin fallback uses Euclidean displacement
+balls in the local frame. This changes the search region and replaces the
+seed-specific restarts. A bounded solve may leave defects, which remain
+visible in the report.
+
+A CAD chart maps its parameter derivatives to columns and checks both interval
+bounds and trim membership. Rank loss freezes the proposal. Original trim and
+curve order, CAD volume error and final nonadjacent skin clearance remain
+separate checks. Fixed skins preserve oriented volume. A CAD change can alter
+linear volume and requires its own audit. Paired splits must subdivide every
+incident exterior triangle and cannot subdivide an artificial cut. Check
+each parent against its two chord children in edge-local coordinates.
+Rounding a temporary midpoint after a large translation could otherwise
+reject the same edge in just one frame. Check positivity on both stored
+meshes, and fixed-shell volume on stored interior splits as well. A clipped
+patch with a disconnected vertex link is rejected. Paired and tolerance
+proposals still require the caller's independent full CAD and saved-mesh audit.
+The paired envelope now uses the optimizer's analytic NumPy penalty on both
+platforms. The optional native penalty remains available separately. Large
+industrial replay throughput has not been measured for this change.
+
+**Frozen comparison against `50808db`.** Windows, default SJ/SICN floors
+0.025 and 0.08. `tests/test_phase2_consolidation.py` reconstructs the unit
+right tetrahedron with interior node 4 at (0.001, 0.3, 0.2), the thin
+bipyramid and the CAD curve and chart inputs. Both revisions repaired the
+one deficient interior cell and preserved volume 1/6. The table shows the
+coordinate of node 4 along the first edge, rounded to six decimals.
+
+| Operation | Before B2 | B2 | Decision |
+|---|---:|---:|---|
+| Seed interior | 0.038279 | 0.252656 | Move node 4 |
+| Independent batch | 0.042686 | 0.252656 | One color, one trial |
+| Coupled star | 0.289445 | 0.252656 | One component, one update |
+| Explicit radius 0.01 | 0.037545 | 0.037545 | Move nodes 0 and 4, verify curve and face distances |
+
+For the first three paths, the common barrier now gives minimum SJ 0.146071
+and SICN 0.252084. The old joint minimum SJ was 0.149808. This is a different
+accepted point, with no claim of uniform improvement. Both paired versions
+flipped the height-0.05 two-cell bipyramid to three passing cells. The SDK
+trial on 34 equal stars used to rank the first 32 by floating noise and XYZ.
+The new cut is nodes 4, 9, …, 159 in every tested frame. Seed retry now uses
+arc length for endpoint matching, the parameter span for Newton termination
+and relative length comparisons. Coincident consecutive samples after a
+large translation no longer invalidate an otherwise ordered open curve.
+The tests run oblique rotation, translation (10000, −20000, 30000) and
+scales 0.01, 1 and 100. They also exercise rejected candidates.
+
+**Replay only.** The public `mesh()` path enables none of these options.
+
+| Legacy generator | Required explicit settings | Default behavior |
+|---|---|---|
+| Two-face Gmsh sweep | `allow_two_face_template=True` or `--allow-two-face-template` on the pyramid-free Gmsh worker | Failed seeds report `boundary_refinement_required` with the original cause and edge or surface refinement advice, before any entity count test. |
+| Revolved blocks | Validated advanced `structured_blocks=True, block_partition="revolved"` on fresh mapped 3D CAD | The linear worker and ordinary mapped requests bypass the partitioner. |
+| Industrial ruled candidate | `ruled=True, allow_ruled_template=True` or `--ruled --allow-ruled-template`. Direct generation also requires the opt-in. | A ruled request without permission fails before checkpoint reuse. The 0.025 mm cap applies only to this historical replay. |
+
+These guards cover the three local compatibility routes. Templates from
+the upstream comparison repository remain outside the engine.
+The Phase 2 exit criteria are recorded below.
 
 1. Promote the reusable incidence checks from `tet_topology_repair.py` into a revisioned complex. Port face, degree-three and ring flips, then insertion and general cavity remeshing. Test inverse operations, rollback under cancellation, conflicting stars, protected interfaces and disconnected domains.
 2. Move batch, joint, paired and tolerance proposals onto that complex. Add constrained untangling, barrier relocation, certified CAD projection and deterministic conflict scheduling. Route boundary infeasibility to Stage 1 or 2. Compare old and new decisions on frozen inputs and document legitimate differences, including formerly silent skips.

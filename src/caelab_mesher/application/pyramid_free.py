@@ -129,7 +129,9 @@ def load_pyramid_free_candidate(path, *, cancel=None, timeout=300.):
 
 def generate_pyramid_free_candidate(source, parent, *, size_mm, cancel=None, timeout=300.,
                                     netgen_python=None, memory_limit_mib=3072, storage_mode="auto",
-                                    boundary_tolerance_mm=0., generator="netgen"):
+                                    boundary_tolerance_mm=0., generator="netgen", allow_two_face_template=False):
+    if type(allow_two_face_template) is not bool or (allow_two_face_template and generator != "gmsh"):
+        raise ValueError("Two-face compatibility replay requires the Gmsh generator")
     cancel = current_cancellation(cancel)
     check_cancelled(cancel)
     if generator not in ("netgen", "gmsh") or (generator == "gmsh" and netgen_python is not None):
@@ -151,6 +153,8 @@ def generate_pyramid_free_candidate(source, parent, *, size_mm, cancel=None, tim
     command = [sys.executable, "-u", "-X", "faulthandler", "-m", "caelab_mesher.adapters.pyramid_free_worker",
                str(source), str(output),
                "--storage-mode", storage_mode, "--boundary-tolerance-mm", str(boundary_tolerance_mm)]
+    if allow_two_face_template:
+        command.append("--allow-two-face-template")
     if generator == "netgen":
         command.extend(("--netgen-size-mm", str(size_mm), "--seed-timeout", str(timeout * .75)))
     elif not automatic:
@@ -161,10 +165,13 @@ def generate_pyramid_free_candidate(source, parent, *, size_mm, cancel=None, tim
 
 
 def generate_graded_candidate(source, parent, *, size_mm, feedback_bands, boundary_tolerance_mm=0.,
-                              ruled=False, cancel=None, timeout=300., memory_limit_mib=3072):
+                              ruled=False, cancel=None, timeout=300., memory_limit_mib=3072,
+                              allow_ruled_template=False):
     """Run iterative sizing in isolated workers and reuse input-bound stages after interruption."""
     cancel = current_cancellation(cancel)
     check_cancelled(cancel)
+    from ..adapters.industrial.pipeline import require_ruled_opt_in
+    require_ruled_opt_in(ruled, allow_ruled_template)
     source, parent = (Path(p).expanduser().resolve() for p in (source, parent))
     if not source.is_file() or source.suffix.lower() not in (".stp", ".step", ".brep"):
         raise ValueError("Select an original STEP or BREP.")
@@ -182,7 +189,7 @@ def generate_graded_candidate(source, parent, *, size_mm, feedback_bands, bounda
             raise ValueError("Use positive ordered feedback pitches within the requested maximum size.")
         command.extend(["--band", str(low), str(high)])
     if ruled:
-        command.append("--ruled")
+        command.extend(("--ruled", "--allow-ruled-template"))
     return _generate(command, output, timeout, cancel, memory_limit_mib)
 
 

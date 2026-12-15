@@ -965,6 +965,11 @@ def _inspect_geometry(request):
 
 
 def generate(request):
+    """Linear generation returns before advanced compatibility dispatch.
+
+    Only validated mapped CAD requests with block_partition="revolved"
+    may enter the legacy axis-dependent partitioner.
+    """
     if request.get("source_kind") == "linear_cad":
         from ..errors import MesherError
         from .gmsh_linear import generate_linear

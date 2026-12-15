@@ -14,7 +14,7 @@ and saved-asset checks. A stricter profile can block publication.
 
 ## Feature-to-stage mapping
 
-| Workflow | PR-A implemented | Phase 2 implementation and remaining work | Phase 3 queue | Downstream responsibility |
+| Workflow | PR-A implemented | Phase 2 engine and follow-up work | Phase 3 queue | Downstream responsibility |
 |---|---|---|---|---|
 | Geometry cleanup and shared perimeters | Stage 1 validates entity tags and records crease and lock sets. Stage 2 shares and checks ordered traces. | Virtual edge toggle, zone cuts, cleanup and reversible defeaturing with ancestry and clearance checks | Propagate labels through hybrid partitions | Preprocessor picks entities and previews changes |
 | CAD controls and batch scenarios | Stages 1–2 resolve `MeshControls`, size cones, exact edge divisions, curvature and washer fields on planar and OCC charts | Re-resolve changed topology, protected local remeshing | Structured washer rows, quad fronts, hex cores and layer transitions | Preprocessor control tree and saved selections, workbench batch scheduling |
@@ -32,6 +32,17 @@ and tag pairs separately before fixing its whole skin. The local result reports
 QI before and after, failed IDs, work and operation counts. QI is advisory.
 Admission compares validity, failure count, worst normalized deficit and mean
 energy in that order. See the [Stage 4 record](general-mesher-architecture.md#phase-2--one-optimizer-and-retirement-of-special-routes).
+
+**GEN-04 PR-B2 completes Phase 2 for the Tet4 engine.** The nine compatibility
+passes now share signed quality, constrained star trials, incidence and
+transactions where applicable. Fixed-facet limits return sizing feedback.
+Explicit tolerance studies retain their original-reference and CAD checks.
+Automatic dispatch excludes two-face, revolved and ruled templates.
+`tests/test_phase2_consolidation.py` exercises frozen decisions, transformed
+stars and edge IDs, rollback and explicit replay. See the
+[consolidation table](general-mesher-architecture.md#phase-2-consolidation-of-the-nine-repair-passes).
+Interactive selection, undo, virtual topology and reversible defeaturing
+remain separate work.
 
 The numerical layer accepts all six **linear** families for analysis. Generation
 remains limited to triangles and tetrahedra. All controls describe the current

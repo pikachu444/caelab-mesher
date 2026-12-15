@@ -108,7 +108,7 @@ better), failing IDs and per-entity results. Presets warn by default. A custom
 quality gates always apply. See the [control schema, metric definitions and sources](docs/commercial-and-academic-meshing-reference.md)
 for curvature, washer sizing, locks, solver limitations and the phase roadmap.
 
-## Improve a Tet4 mesh (GEN-04, PR-B1)
+## Improve a Tet4 mesh (GEN-04, Phase 2 complete)
 
 Three-dimensional `mesh()` jobs run a bounded Stage 4 pass in the worker's
 unit-diameter frame. Exterior triangles, shared interfaces and CAD locks stay
@@ -142,6 +142,17 @@ complex with misplaced vertices. Check the reported determinant after repair.
 An infeasible solve can leave defects. A cancellation predicate or event raises
 `InterruptedError` and leaves the input revision intact.
 
+PR-B2 completes the [nine-pass consolidation](docs/general-mesher-architecture.md#phase-2-consolidation-of-the-nine-repair-passes).
+Fixed-skin, chart-constrained and paired trials use the same incidence and
+signed metrics. A fixed-facet obstruction supplies edge and surface feedback.
+A tolerance study still requires the original CAD and explicit displacement cap.
+
+Public `mesh()` requests cannot select legacy templates. The pyramid-free Gmsh
+worker accepts `--allow-two-face-template` for explicit replay. The industrial
+worker requires both `--ruled` and `--allow-ruled-template`. The advanced CAD
+adapter requires `structured_blocks=True, block_partition="revolved"` for a
+revolved partition. Existing report readers remain available.
+
 ## Reopen saved reports
 
 ```bash
@@ -158,6 +169,8 @@ CAELAB_NETGEN_PYTHON=/path/to/python python -m pytest -m netgen
 CAELAB_MESHER_RECOVERY_DIR=~/saved python -m pytest -m recovery
 ```
 
+`tests/test_phase2_consolidation.py` covers all nine passes, signed trial
+arrays, transformed decisions, failed CAD checks and the three replay guards.
 The suite includes an AST dependency-boundary test (no Qt, host-application or solver-layer imports) and a forbidden-marker scan.
 Control and criteria tests cover all six linear quality families, fresh planar and
 curved CAD regeneration, saved edge counts, CLI errors and verified reopening.

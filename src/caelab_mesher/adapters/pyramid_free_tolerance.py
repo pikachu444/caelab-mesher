@@ -15,6 +15,7 @@ from scipy.spatial import cKDTree
 from .pyramid_free_mesh import _indexed_mesh
 from .pyramid_free_provenance import validate_seed_source, read_seed_geometry_provenance
 from ..reconstruction.meshing_process import check_cancelled
+from ..reconstruction.tet_optimizer import ranked_defects
 from ..reconstruction.tet_tolerance_repair import repair_tet_boundary_tolerance
 from ..reconstruction.tet_topology_repair import _quality_and_volume
 
@@ -130,7 +131,7 @@ def repair_boundary_tolerance(model, source_cad, tolerance_mm=0., *, source_seed
         raise ValueError('Invalid unregularized reference point array')
     quality, _ = _quality_and_volume(points, tets)
     floors = np.array((.025, .08))
-    bad = np.flatnonzero(np.any(quality < floors, axis=1))
+    bad = ranked_defects(tets, quality, floors)
     skin_nodes = np.unique(skin)
     if not len(bad):
         if inherited is not None:
@@ -145,7 +146,6 @@ def repair_boundary_tolerance(model, source_cad, tolerance_mm=0., *, source_seed
         raise ValueError('Further regularization requires the preserved unregularized reference coordinates')
     if len(bad) > _MAX_DEFICIENT_TETS:
         raise ValueError('The deficient Tet catalog exceeds the bounded tolerance-repair limit')
-    bad = bad[np.argsort((quality[bad]/floors).min(axis=1))]
     curves = {tag: cells for (dim, tag), cells in entities.items() if dim == 1}
     if not curves:
         raise ValueError('No original CAD curve mesh groups are available for bounded regularization')
@@ -166,8 +166,9 @@ def repair_boundary_tolerance(model, source_cad, tolerance_mm=0., *, source_seed
         model.occ.synchronize()
         if len(model.getEntities(3)) != 1:
             raise ValueError('Expected one original reference CAD solid')
-        bounds = model.getBoundingBox(-1, -1)
-        geometric_epsilon = max(math.dist(bounds[:3], bounds[3:]), 1.) * 1e-9
+        # Match on the preserved skin in a translation- and rotation-independent frame.
+        offsets = reference[skin_nodes]-reference[skin_nodes[0]]
+        geometric_epsilon = np.linalg.norm(offsets, axis=1).max()*1e-9
         vertex_tags = [tag for _, tag in model.getEntities(0)]
         vertices = {tag: np.asarray(model.getValue(0, tag, []), float) for tag in vertex_tags}
         tree = cKDTree(reference[skin_nodes])

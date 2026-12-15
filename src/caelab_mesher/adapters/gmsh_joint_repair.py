@@ -37,8 +37,12 @@ def _normals_match(model, points, surfaces, cache=None):
     return True
 
 
-def _native_charts(model, ids, requested, cache=None):
+def _native_charts(model, ids, requested, cache=None, *, points=None):
     charts, orders = {}, []
+    if points is None:
+        node_tags, raw, _ = model.mesh.getNodes()
+        points = np.asarray(raw).reshape(-1, 3)[np.argsort(node_tags)]
+    h = np.linalg.norm(points - points[0], axis=1).max()
     for dim, tag in model.getEntities():
         if dim == 3:
             continue
@@ -49,7 +53,8 @@ def _native_charts(model, ids, requested, cache=None):
             continue
         if len(parameters) != dim * len(tags):
             raise ValueError('Expected original CAD parameters for each boundary node')
-        if not np.allclose(model.getValue(dim, tag, parameters), coordinates, rtol=0, atol=1e-9):
+        residual = (model.getValue(dim, tag, parameters)-coordinates).reshape(-1, 3)
+        if not np.all(np.linalg.norm(residual, axis=1) <= 1e-9*h):
             raise ValueError('Stored node does not match its original CAD entity')
         if dim == 0:
             continue
@@ -86,7 +91,7 @@ def joint_proposal(model, *, max_seconds=45., cancel=None, _cache=None, _batch=F
     skin = np.vstack(list(surfaces.values()))
     quality, _ = _quality_and_volume(points, tets)
     requested = np.unique(tets[np.any(quality < [.025, .08], axis=1)])
-    charts, orders = _native_charts(model, ids, requested, _cache)
+    charts, orders = _native_charts(model, ids, requested, _cache, points=points)
 
     def validate_skin(proposal, params):
         for chain, values in orders:
@@ -149,7 +154,7 @@ def _measure(model, *, bad_keys=None, cache=None):
         raise ValueError('Seed contains a reversed CAD surface triangle')
     tags, connectivity = model.mesh.getElementsByType(4, solid[1])
     ids = np.sort(model.mesh.getNodes()[0])
-    _native_charts(model, ids, np.empty(0, dtype=int), cache)
+    _native_charts(model, ids, np.empty(0, dtype=int), cache, points=p)
     boundary_ids = np.concatenate([model.mesh.getNodes(d, tag)[0]
                                    for d, tag in model.getEntities() if d < 3])
     if not np.array_equal(np.sort(boundary_ids), ids[np.unique(skin)]):
@@ -280,19 +285,17 @@ def repair_attached(gmsh, source, output, report, *, deadline, topology, publish
     publish()
     current = before
     from .gmsh_cusp_repair import grade_cusps
-    fronts = [grade_cusps] if topology and before['infeasible_fixed_facets'] else []
-    if topology and before['below'] >= 64:
-        fronts.append(independent_stars)
-    moves = fronts + [joint_proposal]
-    flips = [repair_three_to_two, fill_edge_stars, repair_edge_rings, repair_two_to_three] if topology else []
-    # If a large pass stopped after smoothing, spend the next worker budget
-    # on the pending connectivity changes before repeating the same searches.
-    if flips and restored and restored.get('pending_topology') and before['below'] >= 64:
-        methods = flips + moves
-        report['resumed_topology_first'] = True
-    else:
-        methods = moves + flips
-    for method in methods:
+    from ..reconstruction.tet_optimizer import repair_schedule
+    operations = dict(grade=grade_cusps, batch=independent_stars, joint=joint_proposal,
+                      three_to_two=repair_three_to_two, fill=fill_edge_stars,
+                      ring=repair_edge_rings, two_to_three=repair_two_to_three)
+    schedule = repair_schedule(topology=topology, below=before["below"],
+                               infeasible_fixed_facets=before["infeasible_fixed_facets"],
+                               pending_topology=bool(restored and restored.get("pending_topology")))
+    if schedule[0] == "three_to_two":
+        report["resumed_topology_first"] = True
+    for name in schedule:
+        method = operations[name]
         remaining = deadline - monotonic()
         if not current['below'] or remaining <= 0:
             break
