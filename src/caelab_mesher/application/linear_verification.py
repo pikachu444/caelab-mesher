@@ -1,14 +1,14 @@
 """Neutral incidence, geometry and signed quality checks on serialized simplices."""
 from collections import Counter
 from itertools import combinations
-from math import ceil
+from math import asin, ceil, radians
 
 import numpy as np
 
 from ..adapters.calculix_blocks import ccx_element_block, ccx_node_block
 from ..adapters.msh_worker import read_msh
-from ..reconstruction.linear_quality import element_quality
-from ..reconstruction.tet_topology_repair import _FACES, _skin_incidence
+from ..reconstruction.linear_quality import CornerLimit, corner_attainment, element_quality
+from ..reconstruction.tet_topology_repair import _FACES, _parity, _skin_incidence
 
 
 def read_candidate(path, generated):
@@ -29,6 +29,7 @@ def read_candidate(path, generated):
              for (d, _), b in blocks.items() if d >= 2]
     if saved != generated["blocks"]:
         raise ValueError("MSH labels or ordered connectivity changed")
+    mesh["witnesses"] = generated["witnesses"]
     return mesh
 
 
@@ -59,15 +60,30 @@ def _distribution(values, ids):
             "quantiles": np.sort(values)[indices].tolist()}
 
 
-def _trace(face, triangles, lines, trims, loop_count):
+def _trace(face, triangles, lines, support):
+    key = str(face)
+    trims = support["trims"][key]
+    uses = Counter(map(abs, trims))
+    collapsed = set(support["collapsed"])
+    seams = {t for t, n in uses.items() if n == 2 and t in trims and -t in trims}
+    if any(n != 1 and t not in seams for t, n in uses.items()):
+        raise ValueError(f"Ambiguous trim uses on face {face}")
     directed = Counter((a, b) for i, j, k in triangles for a, b in ((i, j), (j, k), (k, i)))
     boundary = {tuple(sorted((i, j))) for i, j in directed if (j, i) not in directed}
-    expected = {tuple(sorted(edge)) for tag in trims for edge in lines[abs(tag)]}
+    expected = {tuple(sorted(edge)) for tag in uses.keys()-seams-collapsed for edge in lines[tag]}
+    for tag in seams:
+        if any((i, j) not in directed or (j, i) not in directed for i, j in lines[tag]):
+            raise ValueError(f"Unpaired seam {tag} on face {face}")
     if max(directed.values()) != 1 or boundary != expected:
         raise ValueError(f"Face {face} has inconsistent oriented edges or trim coverage")
     edges = (len(directed) + len(boundary)) // 2
     chi = len(np.unique(triangles)) - edges + len(triangles)
-    if chi != 2 - loop_count:
+    # Start with the cut UV domain, then identify duplicated endpoints and
+    # paired seam edges and contract the zero-length edges at physical poles.
+    vertices = {abs(v) for t in uses for v in support["edges"][str(t)]}
+    expected_chi = (2 - support["loop_counts"][key] + len(vertices) - len(trims)
+                    + len(seams) + len(collapsed.intersection(uses)))
+    if chi != expected_chi:
         raise ValueError(f"Face {face} does not preserve CAD loop topology")
     return chi
 
@@ -77,7 +93,8 @@ def _region_euler(cells, face_count, faces, support):
     # Compute the two sides independently from CAD loops and mesh incidence.
     curves = {abs(e) for f in faces for e in support["trims"][str(f)]}
     vertices = {abs(v) for e in curves for v in support["edges"][str(e)]}
-    boundary = len(vertices) - len(curves) + sum(2-support["loop_counts"][str(f)] for f in faces)
+    boundary = len(vertices) - len(curves.difference(support["collapsed"]))
+    boundary += sum(2-support["loop_counts"][str(f)] for f in faces)
     edges = np.sort(cells[:, list(combinations(range(4), 2))].reshape(-1, 2), axis=1)
     chi = len(np.unique(cells)) - len(np.unique(edges, axis=0)) + face_count - len(cells)
     if 2*chi != boundary:
@@ -85,10 +102,74 @@ def _region_euler(cells, face_count, faces, support):
     return chi
 
 
+def _limits(support, rows, dim, tag, cells, xyz, h, outward):
+    """Bind CAD proofs to actual trace incidences before evaluating scores."""
+    proofs = {}
+    faces = {tag} if dim == 2 else set(map(abs, support["regions"][str(tag)]))
+
+    def bind(origin, neighbors, angle, carrier, sector, method):
+        # Bound the largest opening change due to the allowed endpoint
+        # residual, independently of the observed corner quality.
+        shortest = min(np.linalg.norm(xyz[i]-xyz[origin]) for i in neighbors)
+        if shortest <= 2e-7*h:
+            return
+        upper = angle + 2*asin(2e-7*h/shortest)
+        if upper >= asin(.025):
+            return
+        limit = CornerLimit(carrier, sector, upper)
+        for i, j in np.argwhere(cells == origin):
+            if neighbors.issubset(cells[i]):
+                if (i, j) not in proofs or upper < proofs[i, j][0].angle:
+                    proofs[i, j] = (limit, method, angle)
+
+    for proof in support["sectors"]:
+        if proof["face"] not in faces:
+            continue
+        origin = rows[0, proof["vertex"]][0, 0]
+        neighbors = set()
+        for edge in proof["edges"]:
+            line = rows[1, edge]
+            neighbors.add(line[0, 1] if line[0, 0] == origin else line[-1, 0])
+        if len(neighbors) == 2:
+            bind(origin, neighbors, proof["angle"], f"vertex {proof['vertex']}",
+                 f"face {proof['face']} edges {proof['edges']}", "forced_straight_rays")
+    if dim == 3:
+        for wedge in support["wedges"]:
+            # The same two planes can bound a reflex sector in another
+            # region. The CAD proof uses both normals pointing out of this one.
+            if not set(wedge["faces"]).issubset(outward):
+                continue
+            for a, b in rows[1, wedge["edge"]]:
+                for origin, end in ((a, b), (b, a)):
+                    bind(origin, {end}, radians(wedge["degrees"]), f"edge {wedge['edge']}",
+                         f"region {tag} planes {wedge['faces']}", "convex_planar_dihedral")
+    return proofs
+
+
+def _admit(q, proofs, ids, family, tag, records):
+    # The SJ exception applies to exactly one corner. SICN remains a separate
+    # cell gate and no angle can relax the determinant sign.
+    passed = q.corner_sj >= .025
+    for (i, j), (limit, method, angle) in proofs.items():
+        decision = corner_attainment(float(q.corner_sj[i, j]), limit)
+        passed[i, j] = decision["passed"]
+        records.append({"element": ids[i], "corner": int(j), "metric": "sj", "family": family,
+                        "carrier": limit.carrier, "sector": limit.sector, "method": method,
+                        "angle_rad": angle, **decision})
+    failed = (q.determinant_lower <= 0) | ~passed.all(axis=1) | (q.sicn < .025)
+    if failed.any():
+        i = int(np.flatnonzero(failed)[0])
+        raise ValueError(f"Invalid {family} {ids[i]} on entity {tag}, "
+                         f"SJ={q.sj[i]}, SICN={q.sicn[i]}, determinant={q.determinant_lower[i]}")
+
+
 def verify(mesh, support, options):
     """Check every labelled patch and region, including restored CAD measures."""
     length = support["diameter"]
     h = length * options["sizing"]["h_max_rel"]
+    def local_h(dim, tag):
+        return length * support.get("entity_caps_rel", {}).get(f"{dim}:{tag}", options["sizing"]["h_max_rel"])
+
     ids = mesh["nodes"]["ids"]
     xyz = np.asarray(mesh["nodes"]["coordinates"])
     index = {i: j for j, i in enumerate(ids)}
@@ -96,14 +177,32 @@ def verify(mesh, support, options):
     rows = {(d, t): np.array([[index[i] for i in row] for row in b["connectivity"]])
             for (d, t), b in blocks.items()}
     lines = {t: c for (d, t), c in rows.items() if d == 1}
-    max_residual = 0.
+    witnesses = mesh["witnesses"]
+    max_residual = max_deviation = 0.
     for tag, ends in support["edges"].items():
+        if int(tag) in support["collapsed"]:
+            if int(tag) in lines:
+                raise ValueError(f"Unexpected physical segment on collapsed trim {tag}")
+            continue
         a, b = (np.asarray(support["vertices"][str(abs(i))]) for i in ends)
         line = lines[int(tag)]
         if (not np.array_equal(line[:-1, 1], line[1:, 0])
                 or {line[0, 0], line[-1, 1]} != {rows[0, abs(i)][0, 0] for i in ends}):
             raise ValueError(f"Broken trim chain {tag}")
-        chain = xyz[np.r_[line[:, 0], line[-1, 1]]]
+        sequence = np.r_[line[:, 0], line[-1, 1]]
+        chain = xyz[sequence]
+        if witnesses:
+            evidence = witnesses["edges"][tag]
+            if not np.array_equal(np.asarray(ids)[sequence], evidence["chain"]):
+                raise ValueError(f"Curve {tag} changed trace order")
+            if np.any(np.sum(np.diff(chain, axis=0)*evidence["tangents"], axis=1) <= 0):
+                raise ValueError(f"Curve {tag} reverses direction")
+            residual = np.linalg.norm(chain-evidence["points"], axis=1)
+            mid = (chain[1:]+chain[:-1])/2
+            sag = np.linalg.norm(mid-evidence["midpoints"], axis=1)
+            max_deviation = max(max_deviation, float(sag.max())/local_h(1, tag))
+            max_residual = max(max_residual, float(residual.max())/local_h(1, tag))
+            continue
         delta = b-a
         u = (chain-a) @ delta / (delta @ delta)
         if not (np.all(np.diff(u) > 0) or np.all(np.diff(u) < 0)):
@@ -111,11 +210,13 @@ def verify(mesh, support, options):
         residual = np.linalg.norm(chain-a-np.clip(u, 0, 1)[:, None]*delta, axis=1)
         max_residual = max(max_residual, float(residual.max())/h)
     for tag, point in support["vertices"].items():
-        max_residual = max(max_residual, float(np.linalg.norm(xyz[rows[0, int(tag)][0, 0]]-point))/h)
+        vertex = xyz[rows[0, int(tag)][0, 0]]
+        max_residual = max(max_residual, float(np.linalg.norm(vertex-point))/local_h(0, tag))
 
     quality, counts, interface_signs = {}, {}, {}
     euler = {"surfaces": {}, "regions": {}}
     missed_targets = []
+    records = []
     for (dim, tag), block in blocks.items():
         if dim < 2:
             continue
@@ -125,12 +226,20 @@ def verify(mesh, support, options):
         counts[family] = counts.get(family, 0) + len(cells)
         points = xyz[cells]
         normal = None
+        outward = set()
         if dim == 2:
-            normal = support["normals"][key]
-            euler["surfaces"][key] = _trace(tag, cells, lines, support["trims"][key],
-                                             support["loop_counts"][key])
-            residual = np.abs((points-support["centers"][key]) @ normal).max()
-            max_residual = max(max_residual, float(residual)/h)
+            euler["surfaces"][key] = _trace(tag, cells, lines, support)
+            if witnesses:
+                face = witnesses["faces"][key]
+                normal = np.asarray(face["normals"])
+                vertices = xyz[[index[i] for i in face["ids"]]]
+                residual = np.linalg.norm(vertices-face["points"], axis=1).max()
+                sag = np.linalg.norm(points.mean(axis=1)-face["centers"], axis=1).max()
+                max_deviation = max(max_deviation, float(sag)/local_h(2, tag))
+            else:
+                normal = support["normals"][key]
+                residual = np.abs((points-support["centers"][key]) @ normal).max()
+            max_residual = max(max_residual, float(residual)/local_h(2, tag))
             measure = support["areas"][key]
         else:
             faces = [abs(i) for i in support["regions"][key]]
@@ -141,6 +250,11 @@ def verify(mesh, support, options):
             for f in faces:
                 n = len(rows[2, f])
                 use = signs[offset:offset+n]
+                relative = use * _parity(rows[2, f])
+                if not np.all(relative == relative[0]):
+                    raise ValueError(f"Inconsistent region side on CAD face {f}")
+                if relative[0] > 0:
+                    outward.add(f)
                 if f in interface_signs and not np.array_equal(interface_signs[f][0], -use):
                     raise ValueError(f"Inconsistent interface orientation on face {f}")
                 interface_signs.setdefault(f, []).append(use)
@@ -148,15 +262,16 @@ def verify(mesh, support, options):
                     raise ValueError(f"Ambiguous region ownership on face {f}")
                 offset += n
             measure = support["volumes"][key]
+        proofs = _limits(support, rows, dim, tag, cells, xyz, h, outward)
         q = element_quality(family, (points-points[:, :1])/h, normal=normal)
-        failed = (q.determinant_lower <= 0) | (q.sj < .025) | (q.sicn < .025)
-        if failed.any():
-            i = int(np.flatnonzero(failed)[0])
-            raise ValueError(f"Invalid {family} {block['ids'][i]} on entity {tag}, "
-                             f"SJ={q.sj[i]}, SICN={q.sicn[i]}, determinant={q.determinant_lower[i]}")
-        ratio = q.determinant_lower.sum() / (2 if dim == 2 else 6) / (measure / h**dim)
+        _admit(q, proofs, block["ids"], family, tag, records)
+        if dim == 2:
+            a, b, c = points.transpose(1, 0, 2)
+            ratio = np.linalg.norm(np.cross(b-a, c-a), axis=1).sum() / (2*measure)
+        else:
+            ratio = q.determinant_lower.sum() / 6 / (measure / h**3)
         if not np.isfinite(ratio) or abs(ratio-1) > .005:
-            raise ValueError(f"CAD measure mismatch on entity {(dim, tag)}")
+            raise ValueError(f"CAD measure ratio {ratio} on entity {(dim, tag)}")
         quality.setdefault(family, {})[key] = {
             "count": len(cells), "relative_measure_error": float(abs(ratio-1)),
             "sj": _distribution(q.sj, block["ids"]), "sicn": _distribution(q.sicn, block["ids"]),
@@ -170,9 +285,13 @@ def verify(mesh, support, options):
                                            "rank": rank, "target": target, "observed": value})
     if not np.isfinite(max_residual) or max_residual > min(1e-7, options["sizing"]["deviation_over_h"]):
         raise ValueError(f"CAD carrier residual/h exceeds budget ({max_residual})")
+    if not np.isfinite(max_deviation) or max_deviation > options["sizing"]["deviation_over_h"]:
+        raise ValueError(f"Sampled CAD deviation/h exceeds budget ({max_deviation})")
     topology = {"surfaces": len(support["areas"]), "regions": len(support["regions"]), "euler": euler,
                 "interfaces": sum(len(uses) == 2 for uses in interface_signs.values()),
                 "region_faces": {k: sorted(map(abs, v)) for k, v in support["regions"].items()}}
     return {"nodes": len(ids), "counts": counts, "topology": topology, "quality": quality,
             "missed_benchmark_targets": missed_targets,
+            "cad_angle_limits": records,
+            "max_sampled_deviation_over_h": max_deviation,
             "max_carrier_residual_over_h": max_residual, "h": h}

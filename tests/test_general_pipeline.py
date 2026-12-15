@@ -5,6 +5,7 @@ import subprocess
 import sys
 from threading import Event
 
+import numpy as np
 import pytest
 
 from conftest import write_box_step
@@ -211,10 +212,174 @@ def test_trimmed_sheet_profile(tmp_path, curved):
         gmsh.finalize()
     r = MeshRequest(source, tmp_path/"out", dimension=2, strategy="tri", declared_unit="mm",
                     sizing=Sizing(.12))
+    result = mesh(r)
+    summary = result.summary
+    assert tuple(summary["topology"]["euler"]["surfaces"].values()) == (0,)
+    assert summary["max_carrier_residual_over_h"] <= 1e-7
     if curved:
-        with pytest.raises(MesherError, match="straight trims"):
-            mesh(r)
-        assert not r.output.exists()
-    else:
-        summary = mesh(r).summary
-        assert tuple(summary["topology"]["euler"]["surfaces"].values()) == (0,)
+        assert 0 < summary["max_sampled_deviation_over_h"] <= r.sizing.deviation_over_h
+        report = json.loads(result.report_path.read_text())
+        assert any(a == b for a, b in report["support"]["edges"].values())
+
+
+@pytest.mark.gmsh
+@pytest.mark.parametrize("shape", ["extrusion", "cone", "fillet"])
+def test_curved_solids(tmp_path, shape):
+    gmsh = pytest.importorskip("gmsh")
+    source = tmp_path / ("solid.step" if shape == "fillet" else "solid.brep")
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("solid")
+        occ = gmsh.model.occ
+        if shape == "extrusion":
+            outer = occ.addRectangle(0, 0, 0, 8, 6)
+            hole = occ.addDisk(4, 3, 0, 1, 1)
+            cut, _ = occ.cut([(2, outer)], [(2, hole)])
+            occ.extrude(cut, 0, 0, 2)
+        elif shape == "cone":
+            occ.addCone(0, 0, 0, 0, 0, 4, 2, 0)
+        else:
+            solid = occ.addBox(0, 0, 0, 5, 4, 3)
+            occ.synchronize()
+            occ.fillet([solid], [gmsh.model.getEntities(1)[0][1]], [.55])
+        occ.synchronize()
+        gmsh.write(str(source))
+    finally:
+        gmsh.finalize()
+    r = MeshRequest(source, tmp_path/"out", declared_unit="mm", sizing=Sizing(.12),
+                    seed=17, calculix=shape == "extrusion")
+    result = mesh(r)
+    report = json.loads(result.report_path.read_text())
+    summary = result.summary
+    assert summary["counts"]["tet4"] > 0
+    assert tuple(summary["topology"]["euler"]["regions"].values()) == (0 if shape == "extrusion" else 1,)
+    assert summary["max_carrier_residual_over_h"] <= 1e-7
+    assert 0 < summary["max_sampled_deviation_over_h"] <= r.sizing.deviation_over_h
+    assert report["certification"]["orientation"] == "every_triangle_at_projected_centroid"
+    assert report["certification"]["deviation_denominator"] == "entity_size_cap"
+    assert report["support"]["min_cap_rel"] < r.sizing.h_max_rel
+    assert reports.reopen_report(result.report_path, verify_assets=True).accepted
+
+
+@pytest.mark.gmsh
+def test_acute_cad_corner(tmp_path):
+    import math
+    gmsh = pytest.importorskip("gmsh")
+    source = tmp_path / "sector.brep"
+    angle = math.radians(1.2)
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("sector")
+        occ = gmsh.model.occ
+        ids = [occ.addPoint(*p) for p in [(0, 0, 0), (10, 0, 0),
+                                          (10*math.cos(angle), 10*math.sin(angle), 0)]]
+        loop = occ.addCurveLoop([occ.addLine(ids[i-1], ids[i]) for i in range(3)])
+        occ.addPlaneSurface([loop])
+        occ.synchronize()
+        gmsh.write(str(source))
+    finally:
+        gmsh.finalize()
+    r = MeshRequest(source, tmp_path/"out", dimension=2, strategy="tri",
+                    declared_unit="mm", sizing=Sizing(.12))
+    result = mesh(r)
+    report = json.loads(result.report_path.read_text())
+    assert result.summary["counts"]["tri3"] > 1
+    record, = report["certification"]["cad_angle_limits"]
+    assert record["passed"] and record["limited"] and record["metric"] == "sj"
+    assert 0 < record["raw"] <= record["ceiling"] < .025
+    assert record["angle_rad"] == pytest.approx(angle)
+    assert .8 <= record["attainment"] <= 1
+    assert record["method"] == "forced_straight_rays"
+
+
+@pytest.mark.gmsh
+def test_acute_cad_dihedral(tmp_path):
+    gmsh = pytest.importorskip("gmsh")
+    source = tmp_path / "sector.brep"
+    angle = np.deg2rad(1.2)
+    # Offset the two other vertices along the edge so no planar face
+    # angle can explain the low SJ. Only the dihedral proof applies.
+    xyz = [(0, 0, -.25), (0, 0, .25), (1, 0, -.09), (np.cos(angle), np.sin(angle), .09)]
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("sector")
+        occ = gmsh.model.occ
+        ids = [occ.addPoint(*p) for p in xyz]
+        edges, faces = {}, []
+        for loop in ((1, 2, 3), (0, 3, 2), (0, 1, 3), (0, 2, 1)):
+            wire = []
+            for i, j in zip(loop, loop[1:]+loop[:1]):
+                if (j, i) in edges:
+                    wire.append(-edges[j, i])
+                else:
+                    edges[i, j] = occ.addLine(ids[i], ids[j])
+                    wire.append(edges[i, j])
+            faces.append(occ.addPlaneSurface([occ.addCurveLoop(wire)]))
+        occ.addVolume([occ.addSurfaceLoop(faces)])
+        occ.synchronize()
+        gmsh.write(str(source))
+    finally:
+        gmsh.finalize()
+    result = mesh(MeshRequest(source, tmp_path/"out", declared_unit="mm", sizing=Sizing(1.1), seed=17))
+    records = result.summary["cad_angle_limits"]
+    assert len(records) == 2
+    for record in records:
+        assert record["method"] == "convex_planar_dihedral" and record["family"] == "tet4"
+        assert record["angle_rad"] == pytest.approx(angle)
+        assert 0 < record["raw"] < record["ceiling"] < .025
+        assert record["passed"] and .8 <= record["attainment"] <= 1.
+
+
+def test_dihedral_proof_is_local_and_preserves_sicn():
+    from caelab_mesher.application.linear_verification import _admit, _limits
+    from caelab_mesher.reconstruction.linear_quality import element_quality
+
+    angle = np.deg2rad(1.2)
+    cells = np.array([[0, 1, 2, 3]])
+    vertices = np.array([[0., 0., -.25], [0., 0., .25], [1., 0., 0.],
+                         [np.cos(angle), np.sin(angle), 0.]])
+    wedge = {"edge": 7, "faces": [4, 5], "degrees": 1.2}
+    support = {"sectors": [], "wedges": [wedge], "regions": {"1": [4, 5, 6, 8], "2": [-4, -5, 9]}}
+    rows = {(1, 7): np.array([[0, 1]])}
+    proofs = _limits(support, rows, 3, 1, cells, vertices, 1., {4, 5, 6, 8})
+    assert not _limits(support, rows, 3, 2, cells, vertices, 1., {9})
+    q = element_quality("tet4", vertices)
+    assert 0 < q.sj[0] < .025 < q.sicn[0]
+    records = []
+    _admit(q, proofs, [23], "tet4", 1, records)
+    assert {r["corner"] for r in records} == {0, 1}
+    assert all(r["method"] == "convex_planar_dihedral" and r["attainment"] >= .8 for r in records)
+    for inadequate in ({}, {(0, 0): proofs[0, 0]}):
+        with pytest.raises(ValueError, match="Invalid tet4"):
+            _admit(q, inadequate, [23], "tet4", 1, [])
+    with pytest.raises(ValueError, match="Invalid tet4"):
+        _admit(replace(q, sicn=np.array([.01])), proofs, [23], "tet4", 1, [])
+    vertices[:2, 2] *= 3
+    with pytest.raises(ValueError, match="Invalid tet4"):
+        _admit(element_quality("tet4", vertices), proofs, [23], "tet4", 1, [])
+
+
+def test_orientation_checks_nonfirst_triangle_against_its_own_normal():
+    from caelab_mesher.adapters.occ_carriers import oriented_triangles
+
+    class OppositeCharts:
+        def getClosestPoint(self, dim, tag, xyz):
+            assert len(xyz) == 6
+            return xyz, np.array([0., 0., np.pi, 0.])
+
+        def isInside(self, dim, tag, uv, parametric):
+            return len(uv)//2
+
+        def getNormal(self, tag, uv):
+            return np.array([0., 0., 1., 0., 0., -1.])
+
+    nodes = np.array([[0., 0., 1.], [1., 0., 1.], [0., 1., 1.],
+                      [0., 0., -1.], [1., 0., -1.], [0., 1., -1.]])
+    rows = np.array([[0, 1, 2], [3, 5, 4]])
+    np.testing.assert_array_equal(oriented_triangles(OppositeCharts(), 1, rows, nodes), rows)
+    rows[1] = [3, 4, 5]
+    with pytest.raises(ValueError, match="orientation"):
+        oriented_triangles(OppositeCharts(), 1, rows, nodes)

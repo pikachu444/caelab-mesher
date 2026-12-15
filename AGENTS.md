@@ -29,3 +29,4 @@
 - 의존 순서는 `base → reconstruction → adapters → application → pipeline → cli`다. CAD 생성 SDK는 격리된 작업 프로세스에서만 불러온다.
 - `mesh`의 현재 지원 범위와 미충족 출시 기준은 설계 문서 4절에 기록한다. 지원하지 않는 요청은 명시적으로 거부하고, `reopen --verify-assets`로 보고서와 산출물의 해시를 확인한 뒤 게시한다.
 - 공개 계약 변경 시 `tests/test_general_pipeline.py`와 `tests/test_invariance_laws.py`에서 기존 메시 변환과 CAD 재생성 결과를 각각 검증한다.
+- 곡선·곡면은 원본 CAD에서 투영과 방향을 확인한다. 표본 오차의 분모와 검증 범위를 보고서에 밝히며, CAD 각도에 따른 SJ 예외는 근거가 있는 개별 모서리점에만 적용한다.

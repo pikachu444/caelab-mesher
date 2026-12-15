@@ -4,7 +4,7 @@ import math
 import numpy as np
 
 
-def planar_wedges(model):
+def planar_wedges(model, *, length=None):
     """Bound corner SJ at straight edges between two planar faces.
 
     For a positive tetrahedron touching the edge, the SJ at its endpoint
@@ -55,7 +55,8 @@ def planar_wedges(model):
         points = coords.reshape(-1, 3)[order][indices]
         directions = points[:, 1] - points[:, 0]
         # Ensure a numerically displaced CAD endpoint did not open the wedge.
-        if np.max(np.linalg.norm(np.cross(points - point, tangent), axis=2)) > 1.e-9:
+        reference = model.occ.getMass(1, edge) if length is None else length
+        if np.max(np.linalg.norm(np.cross(points - point, tangent), axis=2)) > 1.e-9 * reference:
             continue
         signs = np.sign(directions @ cross)
         if not np.all(signs):

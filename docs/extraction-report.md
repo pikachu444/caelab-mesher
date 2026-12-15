@@ -9,6 +9,11 @@ describe the historical snapshot. The new modules use local contracts and the
 [general mesher design](general-mesher-architecture.md). No external application
 code or additional runtime dependency was imported. Archived readers remain available.
 
+The curved linear path uses the existing isolated OCC runtime. The local
+`adapters/occ_carriers.py` module supplies sizing and projection witnesses.
+The serialized-mesh verifier checks periodic incidence, per-triangle orientation
+and corner-specific CAD angle evidence before publication.
+
 This document records how the `caelab-mesher` package was extracted from the
 upstream REA application repository (branch `codex/mesher-placed-volumes`,
 reference commit `7ec4390`; its `src/` and `native/` trees are identical to

@@ -166,15 +166,65 @@ def test_regeneration(tmp_path, extension, shear):
     for i, (s, r) in enumerate(product(SCALES, ROTATIONS[1:])):
         moved = transport(points, r, s, s*np.array(SHIFTS[-1]))
         current = _regenerate(tmp_path, f"variant{i}", extension, moved)
-        assert current["topology"] == base["topology"]
-        assert abs(current["max_carrier_residual_over_h"]-base["max_carrier_residual_over_h"]) <= .002
-        for family, regions in base["quality"].items():
-            for tag, reference in regions.items():
-                actual = current["quality"][family][tag]
-                n = reference["count"]
-                assert abs(actual["count"]-n) <= max(1, n//50)
-                for metric in ("sj", "sicn", "distortion", "det_over_h_dim"):
-                    det = metric == "det_over_h_dim"
-                    np.testing.assert_allclose(actual[metric]["quantiles"], reference[metric]["quantiles"],
-                                               rtol=.02 if det else 0, atol=0 if det else .01,
-                                               err_msg=f"{i} {family} {tag} {metric}")
+        _compare_regeneration(current, base, i)
+
+
+def _compare_regeneration(current, base, i):
+    assert abs(current["max_sampled_deviation_over_h"]-base["max_sampled_deviation_over_h"]) <= .002
+    assert current["topology"] == base["topology"]
+    assert abs(current["max_carrier_residual_over_h"]-base["max_carrier_residual_over_h"]) <= .002
+    for family, regions in base["quality"].items():
+        for tag, reference in regions.items():
+            actual = current["quality"][family][tag]
+            n = reference["count"]
+            assert abs(actual["count"]-n) <= max(1, n//50)
+            for metric in ("sj", "sicn", "distortion", "det_over_h_dim"):
+                det = metric == "det_over_h_dim"
+                np.testing.assert_allclose(actual[metric]["quantiles"], reference[metric]["quantiles"],
+                                           rtol=.02 if det else 0, atol=0 if det else .01,
+                                           err_msg=f"{i} {family} {tag} {metric}")
+
+
+def _curved_profile(folder, name, dimension, scale, rotation):
+    gmsh = pytest.importorskip("gmsh")
+    source = folder / f"{name}.brep"
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("curved")
+        occ = gmsh.model.occ
+        if dimension == 2:
+            sheet = occ.addRectangle(0, 0, 0, 8*scale, 6*scale)
+            disk = occ.addDisk(4*scale, 3*scale, 0, scale, scale)
+            occ.cut([(2, sheet)], [(2, disk)])
+        else:
+            occ.addCylinder(0, 0, 0, 0, 0, 4*scale, 2*scale)
+        occ.synchronize()
+        if rotation is not None:
+            entities = gmsh.model.getEntities(dimension)
+            axis = Rotation.from_matrix(rotation).as_rotvec()
+            occ.rotate(entities, 0, 0, 0, *axis, np.linalg.norm(axis))
+            occ.translate(entities, *(scale*np.asarray(SHIFTS[-1])))
+            occ.synchronize()
+        gmsh.write(str(source))
+    finally:
+        gmsh.finalize()
+    result = mesh(MeshRequest(source, folder/name, dimension=dimension, declared_unit="mm",
+                              strategy="tet" if dimension == 3 else "tri", sizing=Sizing(.12), seed=17))
+    return result.summary
+
+
+@pytest.mark.gmsh
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_curved_regeneration(tmp_path, dimension):
+    base = _curved_profile(tmp_path, "baseline", dimension, 1., None)
+    assert base["max_sampled_deviation_over_h"] > 0
+    if dimension == 3:
+        # Full periodic lateral surface, two caps and one connected solid.
+        assert sorted(base["topology"]["euler"]["surfaces"].values()) == [0, 1, 1]
+        assert tuple(base["topology"]["euler"]["regions"].values()) == (1,)
+        assert base["h"] == pytest.approx(.12*np.sqrt(32))
+    for i, (scale, rotation) in enumerate(product(SCALES, ROTATIONS[1:])):
+        current = _curved_profile(tmp_path, f"moved{i}", dimension, scale, rotation)
+        assert current["h"] == pytest.approx(scale*base["h"], rel=1e-10)
+        _compare_regeneration(current, base, i)

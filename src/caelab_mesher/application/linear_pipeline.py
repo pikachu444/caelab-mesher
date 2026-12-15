@@ -37,7 +37,7 @@ def generate(source, output, options, unit, checkpoint, event):
             summary["calculix"] = verify(rounded, raw["support"], options)
         checkpoint("export", 5)
         diagnostics = [{"code": "linear_profile", "severity": "info",
-                        "message": "Planar carrier and incidence checks only. Full CAD certification pending."}]
+                        "message": "Sampled CAD and incidence checks. Full CAD certification pending."}]
         if summary["missed_benchmark_targets"] or summary.get("calculix", {}).get("missed_benchmark_targets"):
             diagnostics.append({"code": "benchmark_quality", "severity": "warning",
                                 "message": "See missed_benchmark_targets for failed release percentiles."})
@@ -46,7 +46,10 @@ def generate(source, output, options, unit, checkpoint, event):
                   "strategy": "tet" if options["dimension"] == 3 else "tri",
                   "summary": summary, "diagnostics": diagnostics,
                   "certification": {"geometry": "carrier_and_measure_checks", "order": "linear",
-                                    "optimization": "sdk", "cad_angle_limits": "none"},
+                                    "orientation": "every_triangle_at_projected_centroid",
+                                    "deviation_denominator": "entity_size_cap",
+                                    "optimization": raw["optimization"],
+                                    "cad_angle_limits": summary["cad_angle_limits"]},
                   "assets": {p.name: sha256_file(p) for p in package.iterdir()},
                   **{k: raw[k] for k in ("backend", "support", "preparation", "sdk_quality")}}
         manifest = write_linear_report(package, report)
