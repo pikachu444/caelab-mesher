@@ -55,6 +55,9 @@ publication and surface includes return errors.
 The maximum target is `h_max_rel` times the intrinsic diameter. On curved CAD the
 diameter uses sampled support points. Curvature and turning caps reduce the
 target locally, with distance fields for gradation. `h_min_rel` bounds the field.
+Collapsed chart endpoints use a finite size floor. For periodic ruled patches
+with a single tip, the worker connects graded rings to one physical vertex.
+The report lists explicitly meshed patches in `support.radial_faces`.
 The worker projects the restored mesh onto the original CAD and checks the normal
 at every triangle centroid. `deviation_over_h` limits sampled chord and facet
 deviation. The node residual limit is also capped at 1e-7. Both ratios use the

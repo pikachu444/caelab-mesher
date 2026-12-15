@@ -126,18 +126,18 @@ def configure_sizing(gmsh, support, sizing, curvature):
                     caps[child] = min(caps.get(child, h), cap)
     support["min_cap_rel"] = min(caps.values(), default=h)
     support["entity_caps_rel"] = {f"{d}:{t}": value for (d, t), value in caps.items()}
-    # Allow two additional dyadic levels on regular charts, four around
-    # collapsed endpoints where the smooth curvature estimator loses rank.
-    poles = sorted({support["edges"][t][0] for t in support["collapsed"]})
-    lower = max(sizing["h_min_rel"] or 0., support["min_cap_rel"]/(16 if poles else 4))
-    if poles and lower < h:
-        distance = fields.add("Distance")
-        fields.setNumbers(distance, "PointsList", poles)
-        cone = fields.add("Threshold")
-        for option, value in (("InField", distance), ("SizeMin", lower), ("SizeMax", h),
-                              ("DistMin", 0.), ("DistMax", (h-lower)/min(.2, sizing["gradation"]))):
-            fields.setNumber(cone, option, value)
-        cones.append(cone)
+    # Two dyadic levels below a regular cap. At rank loss terminate the
+    # smooth curvature estimate at the local floor, without a point sink.
+    lower = max(sizing["h_min_rel"] or 0., support["min_cap_rel"]/4)
+    singular = set()
+    seams = set()
+    for face, uses in support["trims"].items():
+        if set(map(abs, uses)).intersection(support["collapsed"]):
+            singular.add((2, face))
+            seams.update(e for e in uses if e > 0 and -e in uses)
+            for edge in map(abs, uses):
+                singular.add((1, edge))
+                singular.update((0, v) for v in support["edges"][edge])
     if cones:
         field = fields.add("Min")
         fields.setNumbers(field, "FieldsList", cones)
@@ -147,20 +147,40 @@ def configure_sizing(gmsh, support, sizing, curvature):
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeMax", h)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    gmsh.model.mesh.setSizeCallback(
-        lambda dim, tag, x, y, z, lc: min(lc, caps.get((dim, tag), h)))
+
+    def local_size(dim, tag, x, y, z, lc):
+        key = dim, tag
+        cap = caps.get(key, h)
+        if key not in singular:
+            return min(cap, lc)
+        # Reserve one dyadic level for the smooth lift and its paired
+        # seam. Physical rims keep their independent chord sizing.
+        target = cap/2 if dim == 2 or (dim == 1 and tag in seams) else cap
+        return min(target, max(lc, cap/4))
+
+    gmsh.model.mesh.setSizeCallback(local_size)
+    return lower
+
+
+def _project(model, tag, points):
+    projected, uv = model.getClosestPoint(2, tag, points.ravel())
+    # Some OCC builds return valid projections with empty (all zero)
+    # parameter pairs. Recover the parameters before any normal/trim query.
+    if not np.any(uv):
+        uv = model.getParametrization(2, tag, projected)
+    return projected.reshape(-1, 3), uv
 
 
 def face_normals(model, tag, triangles):
     """Project every triangle independently. OCC returns a UV pair per centroid."""
     centers = triangles.mean(axis=1)
-    projected, uv = model.getClosestPoint(2, tag, centers.ravel())
+    projected, uv = _project(model, tag, centers)
     if model.isInside(2, tag, uv, True) != len(centers):
         raise ValueError(f"Projected triangle centroid outside CAD trim on face {tag}")
     normals = model.getNormal(tag, uv).reshape(-1, 3)
     if not np.isfinite(normals).all() or np.any(np.linalg.norm(normals, axis=1) == 0):
         raise ValueError(f"Undefined oriented CAD normal on face {tag}")
-    return normals, projected.reshape(-1, 3)
+    return normals, projected
 
 
 def oriented_triangles(model, tag, rows, nodes):
@@ -206,11 +226,11 @@ def projection_witnesses(model, nodes, support):
         rows = model.mesh.getElementsByType(2, tag)[1].reshape(-1, 3)
         ids = np.unique(rows)
         points = np.array([nodes[i] for i in ids])
-        projected, uv = model.getClosestPoint(2, tag, points.ravel())
+        projected, uv = _project(model, tag, points)
         if model.isInside(2, tag, uv, True) != len(ids):
             raise ValueError(f"Projected mesh vertex outside CAD trim on face {tag}")
         triangles = np.array([[nodes[i] for i in row] for row in rows])
         normals, centers = face_normals(model, tag, triangles)
-        faces[tag] = {"ids": ids.tolist(), "points": projected.reshape(-1, 3).tolist(),
+        faces[tag] = {"ids": ids.tolist(), "points": projected.tolist(),
                       "normals": normals.tolist(), "centers": centers.tolist()}
     return {"edges": edges, "faces": faces}

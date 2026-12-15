@@ -185,7 +185,7 @@ def _compare_regeneration(current, base, i):
                                            err_msg=f"{i} {family} {tag} {metric}")
 
 
-def _curved_profile(folder, name, dimension, scale, rotation):
+def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False):
     gmsh = pytest.importorskip("gmsh")
     source = folder / f"{name}.brep"
     gmsh.initialize(readConfigFiles=False)
@@ -197,6 +197,8 @@ def _curved_profile(folder, name, dimension, scale, rotation):
             sheet = occ.addRectangle(0, 0, 0, 8*scale, 6*scale)
             disk = occ.addDisk(4*scale, 3*scale, 0, scale, scale)
             occ.cut([(2, sheet)], [(2, disk)])
+        elif collapsed:
+            occ.addCone(0, 0, 0, 0, 0, 4*scale, 2*scale, 0)
         else:
             occ.addCylinder(0, 0, 0, 0, 0, 4*scale, 2*scale)
         occ.synchronize()
@@ -227,4 +229,17 @@ def test_curved_regeneration(tmp_path, dimension):
     for i, (scale, rotation) in enumerate(product(SCALES, ROTATIONS[1:])):
         current = _curved_profile(tmp_path, f"moved{i}", dimension, scale, rotation)
         assert current["h"] == pytest.approx(scale*base["h"], rel=1e-10)
+        _compare_regeneration(current, base, i)
+
+
+@pytest.mark.gmsh
+def test_collapsed_periodic_regeneration(tmp_path):
+    base = _curved_profile(tmp_path, "baseline", 3, 1., None, collapsed=True)
+    assert sorted(base["topology"]["euler"]["surfaces"].values()) == [1, 1]
+    assert tuple(base["topology"]["euler"]["regions"].values()) == (1,)
+    assert 0 < base["max_sampled_deviation_over_h"] <= Sizing(.12).deviation_over_h
+    for i, scale in enumerate((.01, 100.)):
+        current = _curved_profile(tmp_path, f"moved{i}", 3, scale, ROTATIONS[2], collapsed=True)
+        assert current["h"] == pytest.approx(scale*base["h"], rel=1e-10)
+        assert current["max_sampled_deviation_over_h"] <= Sizing(.12).deviation_over_h
         _compare_regeneration(current, base, i)

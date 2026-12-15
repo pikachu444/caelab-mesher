@@ -223,7 +223,7 @@ def test_trimmed_sheet_profile(tmp_path, curved):
 
 
 @pytest.mark.gmsh
-@pytest.mark.parametrize("shape", ["extrusion", "cone", "fillet"])
+@pytest.mark.parametrize("shape", ["extrusion", "cone", "fillet", "sphere"])
 def test_curved_solids(tmp_path, shape):
     gmsh = pytest.importorskip("gmsh")
     source = tmp_path / ("solid.step" if shape == "fillet" else "solid.brep")
@@ -239,6 +239,8 @@ def test_curved_solids(tmp_path, shape):
             occ.extrude(cut, 0, 0, 2)
         elif shape == "cone":
             occ.addCone(0, 0, 0, 0, 0, 4, 2, 0)
+        elif shape == "sphere":
+            occ.addSphere(0, 0, 0, 2)
         else:
             solid = occ.addBox(0, 0, 0, 5, 4, 3)
             occ.synchronize()
@@ -259,7 +261,37 @@ def test_curved_solids(tmp_path, shape):
     assert report["certification"]["orientation"] == "every_triangle_at_projected_centroid"
     assert report["certification"]["deviation_denominator"] == "entity_size_cap"
     assert report["support"]["min_cap_rel"] < r.sizing.h_max_rel
+    if shape == "cone":
+        assert report["support"]["collapsed"]
+        assert report["support"]["radial_faces"]
     assert reports.reopen_report(result.report_path, verify_assets=True).accepted
+
+
+@pytest.mark.gmsh
+def test_periodic_fans_share_one_interface_mesh(tmp_path):
+    gmsh = pytest.importorskip("gmsh")
+    source = tmp_path / "interface.brep"
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("interface")
+        occ = gmsh.model.occ
+        occ.addCone(0, 0, 0, 0, 0, 4, 2, 0)
+        occ.addCone(0, 0, -4, 0, 0, 4, 0, 2)
+        occ.synchronize()
+        gmsh.write(str(source))
+    finally:
+        gmsh.finalize()
+    result = mesh(MeshRequest(source, tmp_path/"out", declared_unit="mm", sizing=Sizing(.12), seed=17))
+    report = json.loads(result.report_path.read_text())
+    support = report["support"]
+    assert result.summary["topology"]["interfaces"] == 1
+    assert len(result.summary["quality"]["tet4"]) == 2
+    assert len(support["collapsed"]) == 2
+    assert len(support["radial_faces"]) == len(result.summary["quality"]["tri3"]) == 3
+    assert len(support["planes"]) == 1
+    shared = str(support["planes"][0])
+    assert result.summary["quality"]["tri3"][shared]["relative_measure_error"] < .005
 
 
 @pytest.mark.gmsh
@@ -362,18 +394,47 @@ def test_dihedral_proof_is_local_and_preserves_sicn():
         _admit(element_quality("tet4", vertices), proofs, [23], "tet4", 1, [])
 
 
+def test_periodic_fan_link_and_unequal_rings():
+    from collections import Counter
+    from caelab_mesher.adapters.occ_fans import _strip
+
+    inner = list(range(1, 8))
+    outer = list(range(8, 21))
+    rows = _strip([0], inner) + _strip(inner, outer)
+    assert len({tuple(sorted(row)) for row in rows}) == len(rows)
+    uses = Counter((i, j) for row in rows for i, j in zip(row, row[1:]+row[:1]))
+    assert max(uses.values()) == 1
+    assert {(i, j) for i, j in uses if (j, i) not in uses} == set(zip(outer, outer[1:]+outer[:1]))
+
+
+def test_periodic_interpolant_retains_harmonics_on_coarse_rings():
+    from caelab_mesher.adapters.occ_fans import _PeriodicTrace
+
+    def points(n):
+        t = np.arange(n)*2*np.pi/n
+        return np.column_stack((np.cos(t), np.sin(t), .03*np.cos(4*t)))
+
+    trace = _PeriodicTrace(points(8), 12)
+    for n in (5, 8, 17):
+        np.testing.assert_allclose(trace(n), points(n), atol=1e-12)
+
+
 def test_orientation_checks_nonfirst_triangle_against_its_own_normal():
     from caelab_mesher.adapters.occ_carriers import oriented_triangles
 
     class OppositeCharts:
         def getClosestPoint(self, dim, tag, xyz):
             assert len(xyz) == 6
-            return xyz, np.array([0., 0., np.pi, 0.])
+            return xyz, np.zeros(4)
+
+        def getParametrization(self, dim, tag, xyz):
+            return np.array([0., 0., np.pi, 0.])
 
         def isInside(self, dim, tag, uv, parametric):
             return len(uv)//2
 
         def getNormal(self, tag, uv):
+            np.testing.assert_array_equal(uv, [0., 0., np.pi, 0.])
             return np.array([0., 0., 1., 0., 0., -1.])
 
     nodes = np.array([[0., 0., 1.], [1., 0., 1.], [0., 1., 1.],

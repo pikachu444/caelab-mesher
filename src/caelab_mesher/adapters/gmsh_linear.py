@@ -8,6 +8,7 @@ from scipy.spatial.transform import Rotation
 from ..reconstruction.dimensionless_core import normalization, sizing_envelope
 from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
+from .occ_fans import mesh_fans
 from .occ_carriers import (
     acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
     projection_witnesses, samples,
@@ -107,7 +108,7 @@ def _chart(model, dimension, sizing):
     return norm, frame, support, curvature
 
 
-def _restore(model, source, norm, frame):
+def _restore(model, source, norm, frame, support):
     """Retain original entity tags and physical CAD metadata on the exported MSH."""
     entities = []
     nodes = {}
@@ -119,8 +120,16 @@ def _restore(model, source, norm, frame):
         owners.update((int(i), [dim, tag]) for i in ids)
         entities.append((dim, tag, ids, physical, model.mesh.getElements(dim, tag)))
     model.setCurrent(source)
+    edges = {abs(e) for f in support.get("radial_faces", ()) for e in support["trims"][f]}
+    vertices = {v for e in edges for v in support["edges"][e]}
     for dim, tag, ids, xyz, _ in entities:
         if len(ids):
+            # Restore the exact trim before testing the adjacent UV domains.
+            # Even sub-tolerance rounding can put a rim just outside a trim.
+            if dim == 0 and tag in vertices:
+                xyz[:] = model.getValue(0, tag, [])
+            elif dim == 1 and tag in edges:
+                xyz[:] = model.getClosestPoint(1, tag, xyz.ravel())[0].reshape(-1, 3)
             model.mesh.addNodes(dim, tag, ids, xyz.ravel())
     for dim, tag, _, _, (types, groups, connectivity) in entities:
         for typ, ids, conn in zip(types, groups, connectivity):
@@ -147,10 +156,15 @@ def _occ_chart(gmsh, path, norm, frame, support):
     if angle:
         model.occ.rotate(top, 0., 0., 0., *(axis/angle), angle)
     model.occ.synchronize()
-    # A singular chart must retain its exact pole parameters.
-    if not support["collapsed"]:
+    # Transforming shared OCC entities can reassign their tags. Reimport
+    # the normalized shape in traversal order when that happens, without
+    # quantizing a singular chart's pole or seam parameters.
+    retagged = any({t for _, t in model.getEntities(d)} != set(support[name])
+                   for d, name in enumerate(("vertices", "edges", "trims", "regions")))
+    if retagged or not support["collapsed"]:
         gmsh.write(str(path))
-        _canonical_coefficients(path)
+        if not support["collapsed"]:
+            _canonical_coefficients(path)
         model.remove()
         model.add("canonical")
         model.occ.importShapes(str(path))
@@ -222,13 +236,19 @@ def generate_linear(gmsh, request, preparation):
         gmsh.option.setNumber("Mesh." + key, value)
     if curvature:
         _occ_chart(gmsh, Path(request["output_dir"])/"support.brep", norm, frame, support)
-        configure_sizing(gmsh, support, sizing, curvature)
+        lower = configure_sizing(gmsh, support, sizing, curvature)
+        mesh_fans(gmsh, support, sizing, lower)
     grade_acute_traces(model, support["sectors"])
     model.mesh.generate(dimension)
+    if dimension == 3 and support.get("radial_faces"):
+        # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
+        # Revisit the volume cavities with the same fixed-boundary optimizer.
+        optimization["volume_iterations"] = 3
+        model.mesh.optimize("", niter=optimization["volume_iterations"])
     quality = inspect_mesh_quality(gmsh)
     if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
         raise ValueError("Nonpositive SDK quality on normalized mesh")
-    nodes, owners = _restore(model, source, norm, frame)
+    nodes, owners = _restore(model, source, norm, frame, support)
     witnesses = projection_witnesses(model, nodes, support) if curvature else None
     support["wedges"] = planar_wedges(model, length=norm.diameter) if dimension == 3 else []
     blocks = []

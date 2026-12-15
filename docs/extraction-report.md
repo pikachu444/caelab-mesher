@@ -13,6 +13,8 @@ The curved linear path uses the existing isolated OCC runtime. The local
 `adapters/occ_carriers.py` module supplies sizing and projection witnesses.
 The serialized-mesh verifier checks periodic incidence, per-triangle orientation
 and corner-specific CAD angle evidence before publication.
+The local `adapters/occ_fans.py` module constructs finite periodic fans on
+ruled patches using the same OCC and numerical dependencies.
 
 This document records how the `caelab-mesher` package was extracted from the
 upstream REA application repository (branch `codex/mesher-placed-volumes`,
