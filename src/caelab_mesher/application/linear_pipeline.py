@@ -18,7 +18,7 @@ def generate(source, output, options, unit, checkpoint, event):
         checkpoint("cad", 0)
         raw, captured, digest, msh = GmshBackend().generate_linear(
             source, tmp, dimension=options["dimension"], sizing=options["sizing"],
-            seed=options["seed"], cancel_event=event)
+            seed=options["seed"], controls=options.get("controls"), cancel_event=event)
         checkpoint("surface", 1)
         if sha256_file(captured) != digest:
             raise MesherError("verification_failed", "Captured input changed")
@@ -38,6 +38,9 @@ def generate(source, output, options, unit, checkpoint, event):
         checkpoint("export", 5)
         diagnostics = [{"code": "linear_profile", "severity": "info",
                         "message": "Sampled CAD and incidence checks. Full CAD certification pending."}]
+        if any(s.get("criteria_evaluation", {}).get("off_count") for s in (summary, summary.get("calculix", {}))):
+            diagnostics.append({"code": "criteria_off", "severity": "warning",
+                                "message": "Review criteria_evaluation for failing element IDs and metrics."})
         if summary["missed_benchmark_targets"] or summary.get("calculix", {}).get("missed_benchmark_targets"):
             diagnostics.append({"code": "benchmark_quality", "severity": "warning",
                                 "message": "See missed_benchmark_targets for failed release percentiles."})

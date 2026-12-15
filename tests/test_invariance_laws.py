@@ -185,7 +185,7 @@ def _compare_regeneration(current, base, i):
                                            err_msg=f"{i} {family} {tag} {metric}")
 
 
-def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False):
+def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False, controls=None):
     gmsh = pytest.importorskip("gmsh")
     source = folder / f"{name}.brep"
     gmsh.initialize(readConfigFiles=False)
@@ -212,7 +212,8 @@ def _curved_profile(folder, name, dimension, scale, rotation, *, collapsed=False
     finally:
         gmsh.finalize()
     result = mesh(MeshRequest(source, folder/name, dimension=dimension, declared_unit="mm",
-                              strategy="tet" if dimension == 3 else "tri", sizing=Sizing(.12), seed=17))
+                              strategy="tet" if dimension == 3 else "tri", sizing=Sizing(.12), seed=17,
+                              controls=controls))
     return result.summary
 
 
@@ -243,3 +244,73 @@ def test_collapsed_periodic_regeneration(tmp_path):
         assert current["h"] == pytest.approx(scale*base["h"], rel=1e-10)
         assert current["max_sampled_deviation_over_h"] <= Sizing(.12).deviation_over_h
         _compare_regeneration(current, base, i)
+
+
+@pytest.mark.gmsh
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_controlled_planar_regeneration(tmp_path, dimension):
+    import json
+
+    from caelab_mesher.adapters.msh_worker import read_msh
+    from caelab_mesher.reconstruction.mesh_controls import EdgeDivisionControl, EntitySizingControl, MeshControls
+
+    constraints = MeshControls(
+        edge_divisions=(EdgeDivisionControl((1,), 7, distribution="progression", bias=1.05),
+                        EdgeDivisionControl((2,), h_rel=.105, distribution="bump", bias=.8)),
+        entity_sizing=(EntitySizingControl(3, (1,), .12, .04, .3),
+                       EntitySizingControl(2, (1,), .09, .05, .2)))
+    points = np.array(IDEAL["Hex8"]) @ [[13., 0., 0.], [0., 8., 0.], [2., 1.3, 7.]]
+    for i, s in enumerate((1., *SCALES)):
+        p = transport(points, ROTATIONS[2], s, s*np.array(SHIFTS[-1])) if i else points
+        path = tmp_path/f"solid{i}.brep"
+        _cad(path, p)
+        result = mesh(MeshRequest(path, tmp_path/f"mesh{i}", declared_unit="mm", sizing=Sizing(.15),
+                                  dimension=dimension, strategy="tet" if dimension == 3 else "tri",
+                                  controls=constraints, criteria="radioss_explicit", seed=17))
+        data = read_msh(result.mesh_path)
+        lines = {b["entity_tag"]: b["connectivity"] for b in data["blocks"] if b["dimension"] == 1}
+        support = json.loads(result.report_path.read_text())["support"]
+        caps = support["entity_caps_rel"]
+        assert caps["3:1"] == .12 and caps["2:1"] == .09
+        for edge in map(abs, support["trims"]["1"]):
+            assert caps[f"1:{edge}"] == .09
+            assert support["applied_controls"]["entity_min_rel"][f"1:{edge}"] == .05
+            assert support["applied_controls"]["entity_gradation"][f"1:{edge}"] == .2
+        xyz = dict(zip(data["nodes"]["ids"], data["nodes"]["coordinates"]))
+        assert len(lines[1]) == 7
+        lengths = [np.linalg.norm(np.subtract(xyz[b], xyz[a])) for a, b in lines[1]]
+        np.testing.assert_allclose(np.array(lengths[1:])/lengths[:-1], 1.05, rtol=1e-6)
+        length = np.linalg.norm(np.subtract(xyz[lines[2][0][0]], xyz[lines[2][-1][1]]))
+        assert len(lines[2]) == round(length/(.105*support["diameter"]))
+        bump = [np.linalg.norm(np.subtract(xyz[b], xyz[a])) for a, b in lines[2]]
+        assert bump[0] < bump[len(bump)//2]
+        current = result.summary
+        evaluation = current["criteria_evaluation"]
+        assert len(evaluation["per_entity"]) == (6 if dimension == 2 else 1)
+        assert evaluation["element_count"] == current["counts"]["tri3" if dimension == 2 else "tet4"]
+        if i == 0:
+            base = current
+        else:
+            _compare_regeneration(current, base, i)
+            original = base["criteria_evaluation"]
+            assert evaluation["status_counts"] == original["status_counts"]
+            assert evaluation["quality_index"] == pytest.approx(original["quality_index"], abs=1e-9)
+
+
+@pytest.mark.gmsh
+def test_controlled_periodic_generator(tmp_path):
+    from caelab_mesher.adapters.msh_worker import read_msh
+
+    controls = {"edge_divisions": [{"edge_tags": [2], "divisions": 48, "distribution": "progression",
+                                    "bias": .975}]}
+    for i, s in enumerate((1., *SCALES)):
+        name = f"fan{i}"
+        current = _curved_profile(tmp_path, name, 3, s, ROTATIONS[2] if i else None,
+                                   collapsed=True, controls=controls)
+        data = read_msh(tmp_path/name/"mesh.msh")
+        line, = [b for b in data["blocks"] if b["dimension"] == 1 and b["entity_tag"] == 2]
+        assert len(line["ids"]) == 48
+        if i == 0:
+            base = current
+        else:
+            _compare_regeneration(current, base, i)

@@ -508,6 +508,15 @@ Require median absolute time deviation divided by median time $\le0.10$, and pea
 
 ## 4. Implementation roadmap
 
+**GEN-03 Track 1 (PR-A).** [Controls, criteria and literature](commercial-and-academic-meshing-reference.md)
+extend Stages 1–2 with dimensionless CAD constraints and Stage 6 with optional
+screening on the saved top-dimensional cells. The evidence includes transformed
+skewed solids, through-hole rims and a biased generator on a periodic fan.
+Explicit counts survive read-back or the job fails. Washer layers set radial
+resolution in a graded field. Preserving a specified number of element rows
+requires additional topology. Phase 2 owns cavity edits and Phase 3 owns mixed
+generation and curved validity. The release thresholds in Section 3 still apply.
+
 The dependency order is public contract and shared measurements → transactional optimization → hybrid and curved certification. Each phase keeps the previous accepted path available for replay until its replacement passes the same checks. Freeze the benchmark protocol and report every failed case with its smallest reproducible input.
 
 **Phase 0 (charter) and Phase 1 ownership.** Astra 6.3 (`gpt-6.3-astra`) leads all mathematical and algorithmic kernel design directly under Antigravity architectural review. Subagents may perform bounded read-only scans and test sweeps. The lead interprets the results and owns the design decisions.
