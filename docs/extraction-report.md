@@ -295,6 +295,24 @@ literal include rows, per-region ownership, transformed BREP regeneration
 and refusal of damaged or unauthorized transitions. The [measurements](benchmark-matrix-report.md)
 separate the new interior probes from the nine-family sweep campaign.
 
+## Issue #21 – planar edge divisions
+
+GEN-07 disabled [Gmsh boundary size interpolation](https://gmsh.info/doc/texinfo/gmsh.html#Specifying-mesh-element-sizes)
+even when an edge count supplied no sizing field. On the 10 × 10 × 10 STEP
+case with four segments on edge 1, relative size 0.25 and seed 42, both
+failing tetrahedra had four fixed surface nodes before Stage 4. Restoring
+interpolation alone reproduced the uniform sizing result in Gmsh 4.15.2.
+Maximum aspect ratio fell from 5.119 to 3.126 and maximum skew from
+62.45° to 52.49°. The strict `calculix_structural` failure count fell from
+two to zero with the same four saved segments. The corrected MSH matched
+`c801917` byte for byte. After rotation and translation at scales 0.01, 1
+and 100, all three meshes retained 205 tetrahedra and zero failures.
+
+`occ_carriers.configure_sizing` now keeps the uniform bounds and SDK
+defaults when there are no entity caps, field sources or transverse targets.
+`tests/test_mesh_controls.py` checks the strict result and saved edge count
+and verifies that a complete set of transverse links still refines free edges.
+
 ## 7. Known limitations
 
 GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent
