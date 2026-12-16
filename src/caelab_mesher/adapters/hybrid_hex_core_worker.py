@@ -90,10 +90,11 @@ def _cad_skin(gmsh, source, request):
     return read_solid_skin(gmsh, volumes[0][1], request), aliases
 
 
-def read_solid_skin(gmsh, solid, request):
+def read_solid_skin(gmsh, solid, request, *, mass=None):
     """Read one solid's portion of the active OCC model's complete triangle skin."""
     model = gmsh.model
-    mass = model.occ.getMass(3, solid)
+    if mass is None:
+        mass = model.occ.getMass(3, solid)
     require(math.isfinite(mass) and mass > 0, "CAD solid does not have positive volume.")
     boundary = model.getBoundary([(3, solid)], oriented=True)
     require(all(dim == 2 for dim, _ in boundary) and len(boundary) == len({abs(tag) for _, tag in boundary}),
@@ -429,6 +430,9 @@ def _certified_cores(model, solid_skin, request, attempts):
     else:
         specs = [(None, target, None, "fixed-world")]
     for frame, pitch, phase, strategy in specs:
+        if pitch < request.get("h_min_rel", 0.):
+            attempts.append({"pitch": pitch, "status": "core_rejected", "reason": "Below minimum size"})
+            continue
         if phase is None:
             frame = None  # Preserve the original CAD-aligned, lower-corner lattice.
         attempt = {"frame": frame.name if frame else "world", "pitch": pitch, "phase": phase, "strategy": strategy}
@@ -442,10 +446,11 @@ def _certified_cores(model, solid_skin, request, attempts):
                 anchor = frame.world(anchor)
             require(_inside_plc(anchor, skin, nodes), "Hex core is outside the faceted CAD material.")
             hybrid_nodes = nodes.copy()
-            core_cells, cavity = build_core(hybrid_nodes, origin, pitch, cubes, faces, frame)
+            height = request.get("pyramid_height_ratio", .25)
+            core_cells, cavity = build_core(hybrid_nodes, origin, pitch, cubes, faces, frame, height_ratio=height)
             require(len(shell_components(cavity, "Pyramid cavity")) == 1, "Pyramid cavity disconnected.")
             inner_volume = -signed_shell_volume(cavity, hybrid_nodes)
-            expected = pitch**3 * (len(core_cells[5]) + len(core_cells[7])/12)
+            expected = pitch**3 * (len(core_cells[5]) + len(core_cells[7])*height/3)
             require(math.isclose(inner_volume, expected, rel_tol=1e-8), "Pyramid cavity volume differs from its cell union.")
             require(inner_volume < skin_volume, "No positive volume remains for the tet annulus.")
         except PrepError as error:

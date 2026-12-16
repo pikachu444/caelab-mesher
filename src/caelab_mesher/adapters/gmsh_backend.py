@@ -158,11 +158,12 @@ class GmshBackend:
         self.timeout = float(timeout)
 
     def generate_linear(self, source, output_dir, *, dimension, sizing, seed, order=1, controls=None,
-                        strategy="auto", fallback=None, cancel_event=None):
+                        strategy="auto", fallback=None, cancel_event=None, allow_pyramids=False):
         """Run the normalized, conformal CAD profile in a fresh SDK process."""
         work, captured, digest = self._capture(Path(source), output_dir, cancel_event)
         request = {"source_kind": "linear_cad", "strategy": strategy, "fallback": fallback or {}, "source": str(captured),
-                   "output_dir": str(work), "dimension": dimension, "sizing": sizing, "seed": seed, "order": order}
+                   "output_dir": str(work), "dimension": dimension, "sizing": sizing, "seed": seed, "order": order,
+                   "allow_pyramids": allow_pyramids}
         if controls is not None:
             request["controls"] = controls
         result = self._run(request, work, cancel_event)

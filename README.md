@@ -136,7 +136,7 @@ traces while pairing triangles. It tests cap and wall connectivity, solves
 integer divisions and validates swept columns against the original CAD.
 Each shared face has a single mesh. If an interface cannot conform or a
 sweep fails certification, the worker can release the connected regions
-to tetrahedral fill. Both orders use this pyramid-free policy.
+to tetrahedral fill. Both orders use this pyramid-free policy by default.
 
 Read `summary.hybrid.region_strategies` and `fallback_reasons` by CAD tag.
 The strategy is a request. A valid all-tetrahedral result has
@@ -146,6 +146,35 @@ area. The 90% hex target applies to the certified sweepable benchmark cases.
 Arbitrary polycube decomposition and the full [release matrix](docs/general-mesher-architecture.md#3-benchmark-and-invariance-matrix)
 remain open. The include lists one section per present volume type. See
 `verification.calculix.types` in the report and `type` for a single section.
+
+## Fill an unsweepable solid with a hex core (GEN-08)
+
+```console
+caelab-mesher mesh solid.step -o mixed --strategy hex-dominant --allow-pyramids --msh-version 2.2
+caelab-mesher reopen --verify-assets mixed
+```
+
+In Python use `mesh(MeshRequest(source, output, strategy="hex-dominant", allow_pyramids=True))`.
+The option applies only to 3D `hex-dominant`. Each connected component
+tries a conformal sweep first. For an unswept region at order 1 the worker
+holds the original CAD triangles fixed and fills around a Cartesian Hex8
+core with Pyramid5 transitions and a Tet4 outer layer. Both MSH packages
+preserve node ownership. Check `summary.hybrid.interiors` for each
+`hex_core` region, its sweep rejection and interface counts. The measured
+hex volume share can be small.
+
+If the worker cannot certify a mixed interior it raises `MesherError`.
+Order 2 sweeps remain available. A request that needs quadratic pyramids
+fails explicitly. Leave `allow_pyramids=False` for the standard tetrahedral
+fallback and for solvers that require pyramid-free meshes. The separate
+`mesh_cad` API retains its existing return schema.
+
+**Solver compatibility.** With `--calculix`, a Pyramid5 produces an opt-in
+`C3D5` section for pyramid-capable INP readers. The [stock CalculiX 2.24
+element reader](https://github.com/Dhondtguido/CalculiX/blob/master/src/elements.f#L147-L274)
+does **not** accept `C3D5`. The include and report flag this limitation.
+Readback checks IDs, connectivity and signed geometry on rounded coordinates.
+It does not run a solver.
 
 ## Adaptive surfaces and thin solids (GEN-07)
 

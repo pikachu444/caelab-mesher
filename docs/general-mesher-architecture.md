@@ -440,7 +440,7 @@ request = MeshRequest(
     source=Path("assembly.step"), output=Path("run"),
     dimension=3, strategy="auto", interfaces="conformal",
     sizing=Sizing(h_max_rel=0.04, deviation_over_h=0.02, gradation=0.25),
-    order=2, msh_version="4.1", calculix=True, seed=17,
+    order=2, msh_version="4.1", calculix=True, seed=17, allow_pyramids=False,
 )
 result = mesh(request)
 print(result.mesh_path, result.report_path, result.manifest_sha256)
@@ -917,9 +917,9 @@ as the simplex path. No public request enables a replay template.
   discrepancy over 0.5%. Linear swept columns require positive whole-cell
   bounds, SJ and SICN at least 0.025, minimum-bound/mean determinant at
   least 0.10 and longest/shortest edge at most 100.
-- **Fallback.** A component sharing faces with an incompatible region
-  uses the common triangulated interface and Stage 4 Tet4 path. No pyramid
-  transition is generated. Local chart failures release the whole affected
+- **Default fallback.** A component sharing faces with an incompatible region
+  uses the common triangulated interface and Stage 4 Tet4 path. The default
+  excludes pyramid transitions at both orders. Local chart failures release the whole affected
   component. A failed joint projection, elevation or serialized complex
   check can release all remaining swept components. A fresh worker rebuilds
   the traces without the rejected sweep constraints. A failed tetrahedral
@@ -1062,6 +1062,70 @@ certification still apply. The Bernstein filter bounds candidate extrema,
 evaluates candidates with exact integer arithmetic and falls back to the
 full coefficient calculation when unresolved. Saved curved edge checks are
 batched by ownership. No percentile, deviation, sign or time limit changes.
+
+#### Opt-in solid interiors (GEN-08 / #20)
+
+`MeshRequest.allow_pyramids` is a trailing boolean with default `False`.
+The CLI equivalent is `--allow-pyramids`. Only 3D `hex-dominant` can opt
+in. The region graph and sweep planner run first. Components released by
+the planner or certification retain their common triangulated Stage 2
+skin. The default Tet4/Tet10 fill preserves existing CAD seeds and labels.
+The separate pyramid-free subdivision would insert nodes on those traces,
+so the public fallback keeps the conformal simplicial fill. Verification
+rejects pyramids in the default profile, including Gmsh types 7, 14 and 19.
+
+With permission, each unswept linear solid must contain **all three**
+of Hex8, Pyramid5 and Tet4. Insufficient clearance or a failed certificate
+blocks publication. Quadratic sweeps still use the
+existing shared midsides, Gauss checks and Bernstein certificates. If any
+unswept region would require quadratic pyramids, return
+`MesherError("unsupported_profile", ...)` without changing order.
+
+1. **Preserve the boundary.** `adapters/solid_interior.py` snapshots
+   classified points, curves and faces using the field-hex worker. Read
+   each closed oriented skin, including inner shells, from its original
+   CAD face owners. A separate normalized OCC copy supplies solid queries
+   for a planar GEO chart. The Cartesian core worker uses the common
+   intrinsic frame, normalized region sizing and CAD and triangle clearance.
+   Each temporary annulus model remaps only new interior nodes above the
+   assembly's maximum ID. Adjacent regions reuse the same interface tags.
+2. **Close each core.** For cube pitch $p$, the clearance ball has
+   radius $\sqrt{3}p/2$. A square pyramid on a free face can extend
+   $p(\sqrt{3}-1)/2$ beyond its centre while keeping the apex in the
+   same ball. Use this height to improve the transition SJ. Reserve an
+   extra eighth of the requested local pitch for the outer fill in
+   addition to the kernel tolerance. The standalone worker retains its
+   original height of $p/4$. Each pyramid must pair its base with one
+   hex and its four triangles with four tetrahedral faces. The constrained
+   fill keeps both shells fixed. Stage 4 receives the Tet4 subcomplex,
+   locks its exterior and shared interfaces and replaces only Tet4 rows.
+3. **Verify the saved complex.** Require opposite interior cycles, the
+   complete original exterior, region connectivity, Euler counts and
+   signed quality on the serialized coordinates. The pyramid's determinant
+   after removing the apex collapse factor is bilinear on the base.
+   Check the four extrema candidates and require a minimum/maximum ratio
+   of at least 0.10. Keep SJ, SICN and percentile checks. Recompute the
+   interface inventory with `field_hex_transition.audit_solid` and
+   `hybrid_hex_core_geometry.audit_faces`. Compare integrated cell volume
+   with oriented surface flux and the original faceted volume within
+   $10^{-8}$ relative error. The separate CAD measure gate stays at 0.5%.
+4. **Publish the evidence.** `summary.hybrid.interiors` records the sweep
+   rejection, pitch attempts, selected core, fill algorithm and paired
+   face counts for each `hex_core` tag. The MSH 2.2 package must recover
+   the same blocks, ownership and coordinates as the 4.1 candidate.
+   Read back each INP section by element ID and inverse permutation, then
+   rerun verification on rounded coordinates. For Gmsh type 7 the cyclic
+   base precedes the apex. C3D5 requires an explicitly enabled INP reader.
+   Stock [CalculiX 2.24](https://www.dhondt.de/ccx_2.24.pdf) lacks this
+   element. The report sets `verification.calculix.requires_pyramid_reader`
+   and emits the same warning as the include.
+
+The public path uses the Cartesian producer and the field engine's
+incidence and flux checks. In a Gmsh 4.15.2 HXTCombine trial on a blind
+pocket, recombination changed classified boundary triangles. Restoring
+triangles alone still left invalid tetrahedral links. The standalone
+field producer stays separate until it can preserve the prescribed skin
+and pass the full star checks. See the [measured limitations](benchmark-matrix-report.md).
 
 **Still open.** Single-band walls, maximal smooth groups and uniquely
 matched traces do not cover general polycubes, arbitrary partitions or

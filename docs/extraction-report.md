@@ -276,6 +276,25 @@ runtime dependencies or new native libraries were introduced. The separate
 `mesh_cad` schema stays unchanged. See the [campaign](benchmark-matrix-report.md)
 and [wire audit](general-mesher-architecture.md#standalone-wires-and-structural-members-gen-07-audit).
 
+## GEN-08 provenance and verification
+
+Issue #20 connects the existing Cartesian core and constrained tetrahedral
+fill to `pipeline.mesh` through `adapters/solid_interior.py`. The adapter
+works on the worker's classified CAD mesh and shares the field-hex boundary
+inventory, face incidence and volume checks. Standalone workers retain
+their defaults. No SDK import moved into the host process. No solver,
+host UI, native dependency or comparison asset was added.
+
+The linear INP permutation follows the cyclic base and apex convention
+in the [Gmsh node ordering](https://gmsh.info/doc/texinfo/gmsh.html#Node-ordering)
+and [Abaqus solid element library](https://docs.software.vt.edu/abaqusv2026/English/SIMACAEELMRefMap/simaelm-r-3delem.htm).
+The [CalculiX element reader](https://github.com/Dhondtguido/CalculiX/blob/master/src/elements.f#L147-L274)
+limits native solver compatibility. The opted-in C3D5 section is for INP
+interchange. `tests/test_unified_solid_hybrid.py` checks both saved formats,
+literal include rows, per-region ownership, transformed BREP regeneration
+and refusal of damaged or unauthorized transitions. The [measurements](benchmark-matrix-report.md)
+separate the new interior probes from the nine-family sweep campaign.
+
 ## 7. Known limitations
 
 GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent

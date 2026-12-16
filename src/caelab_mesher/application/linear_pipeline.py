@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
+from ..adapters.calculix_blocks import C3D5_WARNING
 from ..adapters.gmsh_backend import GmshBackend, GmshBackendError
 from ..adapters.msh_writer import read_msh_package, write_msh22
 from ..assets import sha256_file
@@ -23,7 +24,8 @@ def generate(source, output, options, unit, checkpoint, event):
                 raw, captured, digest, msh = GmshBackend().generate_linear(
                     source, tmp, dimension=options["dimension"], sizing=options["sizing"],
                     seed=options["seed"], order=options["order"], strategy=options["strategy"],
-                    controls=options.get("controls"), fallback=fallback, cancel_event=event)
+                    controls=options.get("controls"), fallback=fallback, cancel_event=event,
+                    allow_pyramids=options["allow_pyramids"])
             except GmshBackendError as exc:
                 if exc.code != "sweep_rejected" or options["strategy"] not in ("hex-dominant", "tet"):
                     raise
@@ -32,7 +34,7 @@ def generate(source, output, options, unit, checkpoint, event):
                     raise
                 fallback.update(dict.fromkeys(rejected, str(exc)))
                 continue
-            mesh = read_candidate(msh, raw, options["order"])
+            mesh = read_candidate(msh, raw, options["order"], allow_pyramids=options["allow_pyramids"])
             count = sum(len(b["ids"]) for b in mesh["blocks"] if b["dimension"] == options["dimension"])
             if options["budget"] is not None and count > options["budget"]:
                 raise MesherError("resource_limit", "Element budget exceeded", {"elements": count})
@@ -74,7 +76,7 @@ def generate(source, output, options, unit, checkpoint, event):
         if curved:
             verification["bernstein"] = summary["high_order"]
         if options["calculix"]:
-            rounded = write_include(package / "mesh.inp", mesh)
+            rounded = write_include(package / "mesh.inp", mesh, allow_pyramids=options["allow_pyramids"])
             summary["calculix"] = verify(rounded, raw["support"], options)
             types = include_types(mesh)
             verification["calculix"] = {"types": types, **({"type": types[0]} if len(types) == 1 else {}),
@@ -82,6 +84,9 @@ def generate(source, output, options, unit, checkpoint, event):
         checkpoint("export", 5)
         diagnostics = [{"code": "quadratic_profile" if curved else "linear_profile", "severity": "info",
                         "message": "Sampled CAD and incidence checks. Full CAD certification pending."}]
+        if options["calculix"] and "pyramid5" in summary["counts"]:
+            verification["calculix"]["requires_pyramid_reader"] = True
+            diagnostics.append({"code": "c3d5_interchange", "severity": "warning", "message": C3D5_WARNING})
         if curved and summary["high_order"]["damped_nodes"]:
             diagnostics.append({"code": "curvature_backtracked", "severity": "warning",
                                 "message": "Damped shared midsides. See high_order for factors and CAD target gap."})

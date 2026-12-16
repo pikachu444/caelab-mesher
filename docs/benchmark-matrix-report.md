@@ -1,6 +1,185 @@
-# Section 3 observations — GEN-07
+# Section 3 observations
 
-## Windows campaign, 2026-12-16
+## GEN-08 · Windows campaign, 2026-12-16
+
+**28 of 36 requests passed the measured checks.** All 36 published and
+reopened with verified assets. Eight missed raw SJ or SICN percentiles.
+There were no other failures, timeouts or tetrahedral fallbacks. The
+quadratic tetrahedral manifold completed in 84.18 s this time. Its nine
+misses on each readback replace the GEN-07 timeout. The pass count is
+unchanged. These samples do not qualify Section 3.
+
+`python tools/benchmark_matrix.py --matrix --output build/gen08` used the
+default pyramid-free policy, seed 1706, one meshing thread, interior BREP
+vectors, relative size 0.15, deviation/h limit 0.01, both orders, MSH 4.1,
+solid INP includes and the existing 120 s process deadline. The environment
+was Windows 11, Python 3.13.5, Gmsh 4.15.2, NumPy 2.5.4 and SciPy 1.18.1.
+The campaign recorded generator SHA-256
+`e3d30901ad4426646dd086b8a4601a07e82fdaec579cfe0435ef49ccc1443857`.
+The generated Markdown title was subsequently made version neutral.
+Timing overlapped development checks. A single completed run gives no
+evidence of a repeatable speedup.
+
+The columns compare **pass / percentile miss / other failure / timeout**.
+Cells count the requested dimension and were identical across orders.
+Times in seconds cover the request through verified reopen, in order
+1 / 2. The simplex strategies were `tri` and `tet`, and the mixed
+strategies were `quad-dominant` and `hex-dominant`.
+
+| Family | GEN-07 | GEN-08 | Simplex cells | Simplex s | Mixed cells | Mixed s |
+|---|---|---|---:|---:|---:|---:|
+| loft | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 89,856 | 32.39 / 74.56 | 7,488 | 8.13 / 26.85 |
+| sheet | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 242 | 3.22 / 3.56 | 121 | 3.46 / 3.61 |
+| shell | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 26,244 | 11.35 / 23.53 | 507 | 2.21 / 3.12 |
+| manifold | 0 / 3 / 0 / 1 | 0 / 4 / 0 / 0 | 86,339 | 50.62 / 84.18 | 23,579 | 14.24 / 64.95 |
+| channel | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 55,312 | 18.63 / 45.08 | 9,216 | 5.54 / 37.52 |
+| block | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 8,880 | 4.73 / 9.30 | 54 | 2.00 / 2.65 |
+| split | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 10,656 | 4.11 / 10.90 | 54 | 3.07 / 3.92 |
+| tjunction | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | 108 | 3.59 / 2.66 | 54 | 2.45 / 3.00 |
+| ribbed_housing | 0 / 4 / 0 / 0 | 0 / 4 / 0 / 0 | 47,117 | 35.72 / 74.26 | 12,870 | 17.70 / 50.66 |
+
+### Opt-in comparison on the two remaining families
+
+Four additional jobs set `allow_pyramids=True` on the same BREP inputs.
+All retained their sweeps. For each pair the MSH and INP files were
+byte-identical across policies. The new core path therefore cannot improve
+the existing scores on these inputs. Each tet row missed 6 targets per
+readback on the housing and 9 on the manifold. The table gives the mixed
+results. Percentage is integrated hex volume. Misses count per-entity
+nearest ranks at 1%, 5% and 50%, with thresholds 0.10, 0.20 and 0.45.
+
+| Family | Order | Swept regions | Hex / wedge | Hex volume | Opt-in s | Min SJ / SICN / distortion | MSH / INP misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ribbed_housing | 1 | 1 | 12,272 / 598 | 92.6239% | 15.43 | 0.38870 / 0.09220 / 0.26852 | 10 / 10 |
+| ribbed_housing | 2 | 1 | 12,272 / 598 | 92.6239% | 50.67 | 0.38870 / 0.09220 / 0.27665 | 10 / 10 |
+| manifold | 1 | 3 | 22,933 / 646 | 98.1497% | 20.05 | 0.08716 / 0.06804 / 0.29159 | 23 / 23 |
+| manifold | 2 | 3 | 22,933 / 646 | 98.1497% | 71.02 | 0.08716 / 0.06804 / 0.29138 | 23 / 23 |
+
+Across the eight standard rows for these two families the largest sampled
+deviation/h was 0.006217 rounded up. Maximum relative CAD measure errors
+were below 0.000104 at order 1 and 6.45e-9 at order 2. The manifold kept
+two interfaces. All six seeded housing traces kept three intervals. The
+housing's three interior segments crossed 3 / 3 / 4 cells on sweeps and
+3 / 3 / 7 on tet fills. These segments sample only part of the wall.
+
+To reproduce the four opt-in jobs after a fresh matrix run, execute from
+the repository root with the same interpreter.
+
+```python
+from pathlib import Path
+from tools import benchmark_matrix as matrix
+
+folder = Path("build/gen08")
+for name in ("manifold", "ribbed_housing"):
+    source = folder / f"{name}-interior.brep"
+    spec = matrix.parameters(name, [.5] * 4)
+    for order in (1, 2):
+        job = matrix._job(source, name, spec, "hex-dominant", order, suffix="-allowed")
+        job["allow_pyramids"] = True
+        row = matrix.isolated(job, monitor=False)
+        print(name, order, row.get("methods"), row["failed"], row.get("error"))
+```
+
+### Why a uniform layer change falls short
+
+On the saved linear sweeps, exclude cap faces and measure orthogonal wall
+quads. With axial step $z$ and rim chord $c$, their SICN is
+$2cz/(c^2+z^2)$. The nearest-rank median on every wall matched the report
+within 1e-7 at the actual step. Re-evaluating those same chords with
+1 through 400 uniform depth intervals gave the following sensitivity.
+This calculation holds the cap mesh fixed and predicts wall quality only.
+
+| Family | Actual layers | Lowest wall median | Best layers for that minimum | Best minimum |
+|---|---:|---:|---:|---:|
+| ribbed_housing | 13 | 0.22983 | 14 | 0.23289 |
+| manifold | 17 | 0.15447 | 32 | 0.28184 |
+
+Reaching 0.45 on a uniformly spaced wall requires an aspect ratio at
+most 4.21. Two such walls sharing a step can accommodate a chord ratio
+of at most about 17.7. The housing has constant-pitch walls with chords
+0.002867 and 0.183333 in fixture units, a ratio near 64. The manifold
+has 0.001371 and 0.065179, a ratio near 48. The manifold's 5-degree
+corner also limits incident cap and wedge SJ to about 0.08716. Joint
+rim grading and conformal changes of layer count across patches need
+further work. We kept the percentile and incidence gates unchanged.
+
+### Unsweepable interior probes
+
+Separate order-1 BREP probes used seed 17, deviation/h limit 0.02 and
+the INP writer. The stock spans 8 × 6 × 5. A 3 × 2 rectangular cut starts
+at (2, 2, 3) and extends through the top. The blind bore instead starts
+at (3, 3, 2) with radius 1 and extends through the top. These are extra
+tests outside the 36 rows. The 90% sweep target does not apply.
+
+| Probe | Relative size | MSH | Skin Tri3 | Hex8 / Pyramid5 / Tet4 | Hex volume | Tet4 median SJ | MSH misses |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Pocket, default | 0.12 | 4.1 | 464 | 0 / 0 / 776 | 0% | 0.40615 | 1 |
+| Pocket, opt-in | 0.12 | 4.1 | 464 | 3 / 14 / 864 | 3.1776% | 0.42026 | 1 |
+| Pocket, opt-in | 0.08 | 4.1 | 940 | 88 / 166 / 3,042 | 27.6174% | 0.41788 | 2 |
+| Blind bore, opt-in | 0.12 | 2.2 | 3,354 | 6 / 22 / 6,353 | 6.2837% | 0.24187 | 4 |
+
+The coarser pocket retained all classified triangles and boundary node
+coordinates. Its 14 pyramid bases paired with hexes and 56 sides with
+tetrahedra. Stage 4 changed the Tet4 count from 865 to 864. Minimum
+pyramid SJ and SICN were 0.45970 and 0.83205. Refining the pocket raised
+the hex fraction but left the Tet4 median below 0.45 and the first
+percentile at 0.09881. The bore missed the Tri3 median and three Tet4
+SJ ranks. A verified package can still miss benchmark targets. The
+C3D5 checks cover INP round-trip geometry only. Stock CalculiX 2.24
+cannot consume that section.
+
+For a compatibility check, the GEN-07 base
+`82554d385a0edc518e1fe3ce7a2c8cdc68ecf2c4` generated the same pocket at
+size 0.12 in both MSH formats with INP enabled. GEN-08 reopened both
+original packages with asset verification. Regeneration with the default
+pyramid policy produced identical summaries and byte-identical MSH and
+INP files, including the 2.2 metadata companion.
+
+An additional pocket run used the public sizing and seed defaults
+(`h_max_rel=0.04`, seed 0) with pyramids enabled and no INP. MSH 4.1
+reopened with 1,680 Hex8, 1,084 Pyramid5 and 12,284 Tet4, giving 65.9052%
+hex volume. Tet4 median SJ was 0.43975. The different seed and surface
+mesh preclude attributing the change to pitch alone.
+
+For the size-0.12 pocket, a separate regeneration check crossed the six
+rotations, three shifts and three scales from `benchmark_matrix.frames(1706)`.
+Translations used the scaled stock diagonal. The 54 BREP inputs alternated
+between MSH 4.1 and 2.2 with the INP enabled. All 54 reopened and retained
+the same counts, labelled topology and `hex_core` method. Against the
+identity frame the largest absolute SJ, SICN or distortion quantile
+difference was 2.74e-11 rounded up. The largest relative normalized
+determinant quantile difference was below 3.75e-11. Sampled deviation/h
+was unchanged. All 54 still missed the Tet4 median target.
+
+The curved blind bore also reopened at scales 0.01, 1 and 100 after a
+0.713 radian rotation around (1, 2, 3) and a scaled translation of
+(3000, −5000, 7000). Each MSH 4.1 result retained the original MSH 2.2
+counts and passed the regeneration comparison. Each retained the four
+percentile misses. A separate pocket with region size bounds 0.06–0.08
+kept its nine prescribed intervals on a protected edge and selected
+pitch 0.08. Forcing minimum and maximum pitch to 0.4 left no room for
+a core. The request failed without publishing a package.
+
+### Scaling and outstanding evidence
+
+One warm-up and five measured processes per fixed block resolution gave
+the following observations. All three samples met the stability limits
+and both successive ratios stayed inside the measured envelope.
+
+| Cells | Median s | Relative MAD | Sampled peak bytes | Peak spread |
+|---:|---:|---:|---:|---:|
+| 48 | 3.0524 | 0.0145 | 193,667,072 | 0.0227 |
+| 180 | 3.0268 | 0.0294 | 192,208,896 | 0.0109 |
+| 567 | 3.3128 | 0.0273 | 196,653,056 | 0.0170 |
+
+Work counters, swap exclusion, between-sample peaks, continuous geometric
+error bounds and the full endpoint, held-out, format and transformation
+matrix remain unverified. The following GEN-07 record is preserved for
+comparison, including its original timeout.
+
+---
+
+## GEN-07 · Windows campaign, 2026-12-16
 
 `python tools/benchmark_matrix.py --matrix --output build/gen07` ran the
 interior vector of each family in BREP, both strategies and orders, MSH 4.1

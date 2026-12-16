@@ -258,7 +258,7 @@ def _add_back_core_cells(cubes, admissible):
     return restored
 
 def select_core(model, solid, cad_faces, skin, nodes, pitch, safety_margin, kernel_tol, frame=None, phase=0., *, screen_columns=False):
-    # Every point in a cube and its h=s/4 transition pyramids lies in
+    # Every point in a cube and its bounded transition pyramids lies in
     # the cube's circumradius ball; certify that ball against CAD and PLC.
     clearance = math.sqrt(3) * pitch / 2 + safety_margin + kernel_tol
     require(math.isfinite(clearance), "CAD clearance is outside the supported numeric range.")
@@ -345,7 +345,8 @@ def select_core(model, solid, cad_faces, skin, nodes, pitch, safety_margin, kern
     return origin, sorted(cubes), faces, metrics
 
 
-def build_core(nodes, origin, pitch, cubes, faces, frame=None):
+def build_core(nodes, origin, pitch, cubes, faces, frame=None, *, height_ratio=.25):
+    require(0 < height_ratio <= (math.sqrt(3)-1)/2, "Pyramid tip outside certified clearance ball.")
     vertex_ids = {}
     cells = {5: [], 7: []}
     next_id = max(nodes) + 1
@@ -367,7 +368,7 @@ def build_core(nodes, origin, pitch, cubes, faces, frame=None):
         base = tuple(vertex_ids[corner] for corner in face)
         center = tuple(math.fsum(nodes[i][axis] for i in base) / 4 for axis in range(3))
         outward = frame.vector(direction) if frame is not None else direction
-        nodes[next_id] = add(center, scale(outward, pitch / 4))
+        nodes[next_id] = add(center, scale(outward, pitch * height_ratio))
         cells[7].append((*base, next_id))
         cavity.extend((v, u, next_id) for u, v in _face_edges(base))
         next_id += 1

@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ..adapters.field_hex_transition import audit_solid
-from ..adapters.field_hex_worker import _signature
+from ..adapters.field_hex_worker import _flux, _signature
 from ..adapters.gmsh_backend import cad_coordinate_length_unit
+from ..adapters.hybrid_hex_core_geometry import audit_faces
 from ..adapters.msh_worker import read_msh
 from ..errors import PrepError
 from .hybrid_hex_core import HybridHexCoreCandidate, _native_mesh, _run_worker
@@ -18,6 +19,22 @@ from .mesh_candidates import AssetDigest, _sha
 
 
 ENGINE = "gmsh_rtree_hxt_combine"
+
+
+def verify_interior(groups, skin, coordinates, evidence, volume):
+    """Audit the serialized mixed region against its original unit-diameter shell."""
+    cells = {kind: rows.tolist() for kind, rows in groups}
+    facets = [row for patch in skin for row in patch.tolist()]
+    _, exterior = audit_solid(cells, facets)
+    used = set(chain.from_iterable(row for rows in cells.values() for row in rows))
+    nodes = {i: tuple(coordinates[i]) for i in used}
+    if (len(cells[5]) != evidence["core"]["core_voxels"]
+            or audit_faces(nodes, cells, exterior) != evidence["interfaces"]):
+        raise ValueError("Hybrid core or interface inventory changed")
+    flux = _flux(exterior, nodes)
+    if (not math.isclose(flux, volume, rel_tol=1e-8)
+            or not math.isclose(flux, evidence["faceted_volume_rel"], rel_tol=1e-8)):
+        raise ValueError("Hybrid volume differs from the fixed CAD skin")
 
 
 def verify_field_export(raw, report):

@@ -102,7 +102,7 @@ def _chart(model, dimension, sizing, controls=None, *, sweep=False):
     frame = _basis(norm.normalize(points))
     local = np.round(norm.normalize(points) @ frame.T, decimals=decimals)
     local[local == 0] = 0.
-    model.add("normalized")
+    model.add("polyhedral")
     geo = model.geo
     for t, point in zip(vertices, local):
         geo.addPoint(*point, tag=t)
@@ -234,7 +234,7 @@ def _canonical_coefficients(path):
     path.write_text("\n".join(lines)+"\n", encoding="ascii")
 
 
-def _stage4(model, controls, swept=(), *, chart=None):
+def _stage4(model, controls, swept=(), *, chart=None, interiors=()):
     """Optimize in the intrinsic chart. Only volume blocks and free nodes can change."""
     regions_to_fill = [tag for _, tag in sorted(model.getEntities(3)) if tag not in swept]
     if not regions_to_fill:
@@ -255,13 +255,16 @@ def _stage4(model, controls, swept=(), *, chart=None):
         return indices
 
     blocks, regions, element_tags = [], [], []
+    tet_ids = {}
     for tag in regions_to_fill:
         types, groups, connectivity = sdk.getElements(3, tag)
-        if list(types) != [4] or not len(groups[0]):
+        if sorted(types) != ([4, 5, 7] if tag in interiors else [4]) or not all(map(len, groups)):
             raise ValueError("Expected normalized Tet4 coverage")
-        blocks.append(local(connectivity[0]).reshape(-1, 4))
-        regions.append(np.full(len(groups[0]), tag, dtype=np.int64))
-        element_tags.extend(groups[0].tolist())
+        index = list(types).index(4)
+        tet_ids[tag] = groups[index]
+        blocks.append(local(connectivity[index]).reshape(-1, 4))
+        regions.append(np.full(len(groups[index]), tag, dtype=np.int64))
+        element_tags.extend(groups[index].tolist())
     skin_faces = {abs(f) for tag in regions_to_fill for _, f in model.getBoundary([(3, tag)], combined=False)}
     skin = local(np.concatenate([sdk.getElementsByType(2, f)[1] for f in sorted(skin_faces)])).reshape(-1, 3)
     locks = set()
@@ -288,7 +291,7 @@ def _stage4(model, controls, swept=(), *, chart=None):
             first = int(sdk.getMaxElementTag())+1
             element_tags.extend(range(first, first+extra))
         for tag in regions_to_fill:
-            sdk.removeElements(3, tag)
+            sdk.removeElements(3, tag, tet_ids[tag])
         offset = 0
         for tag in regions_to_fill:
             cells = mesh.tetrahedra[mesh.region_ids == tag]
@@ -336,6 +339,11 @@ def generate_linear(gmsh, request, preparation):
                          simplex=simplex, curvature=curvature)
              if sweep or simplex else {})
     simplex = simplex and bool(plans)
+    interiors = (sorted(support["regions"].keys() - plans.keys())
+                 if sweep and request.get("allow_pyramids") is True else [])
+    if interiors and request["order"] != 1:
+        raise MesherError("unsupported_profile", "Quadratic pyramid transitions are unsupported",
+                          {"regions": interiors})
     if strategy == "tet" and request.get("fallback"):
         support["product_rejections"] = request["fallback"]
     try:
@@ -367,15 +375,28 @@ def generate_linear(gmsh, request, preparation):
                 gmsh.option.setNumber("Mesh.MeshOnlyVisible", 1)
                 model.mesh.generate(2)
                 gmsh.option.setNumber("Mesh.MeshOnlyVisible", 0)
+        elif interiors:
+            from .solid_interior import fill_interiors
+
+            model.mesh.generate(2)
+            chart = model.getCurrent()
+            # Polyhedral surfaces use the rounded GEO chart. Keep their exact
+            # nodes but use a separate, normalized OCC copy for solid queries.
+            if not curvature:
+                model.setCurrent(source)
+                _occ_chart(gmsh, Path(request["output_dir"])/"support.brep", norm, frame, support)
+            cad = model.getCurrent()
+            model.setCurrent(chart)
+            fill_interiors(gmsh, cad, interiors, support, sizing, targets)
         else:
             model.mesh.generate(dimension)
-        if dimension == 3 and support.get("radial_faces"):
+        if dimension == 3 and support.get("radial_faces") and not interiors:
             # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
             # Revisit the volume cavities with the same fixed-boundary optimizer.
             optimization["volume_iterations"] = 3
             model.mesh.optimize("", niter=optimization["volume_iterations"])
         if dimension == 3 and not simplex:
-            optimization["stage4"] = _stage4(model, controls, plans)
+            optimization["stage4"] = _stage4(model, controls, plans, interiors=interiors)
         if not hybrid and not simplex:
             quality = inspect_mesh_quality(gmsh)
         quadratic = request.get("order", 1) == 2
