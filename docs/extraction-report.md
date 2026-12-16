@@ -266,6 +266,16 @@ suite checks transformed one-sided, matched and annular partitions, shared
 interface choices, seeded generators and fresh-process growth calculations.
 
 
+Issue #18 adds independently written CAD sampling and sheet incidence
+checks to the existing worker and a pure-array body-centred subdivision
+in `reconstruction/product_tetrahedra.py`. It reuses the product topology
+solver, TetComplex optimizer and exact polynomial certificate machinery.
+The two additional OCC fixtures and their independent readback checks live
+in the benchmark tool and tests. No comparison assets, GUI imports, solver
+runtime dependencies or new native libraries were introduced. The separate
+`mesh_cad` schema stays unchanged. See the [campaign](benchmark-matrix-report.md)
+and [wire audit](general-mesher-architecture.md#standalone-wires-and-structural-members-gen-07-audit).
+
 ## 7. Known limitations
 
 GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent

@@ -46,7 +46,8 @@ print(result.mesh_path, result.report_path, result.manifest_sha256)
 
 Use a **new directory** for each run. The linear elements can follow planar or curved
 OCC geometry, including circular holes, periodic faces, cones and fillets. Use a
-single free patch, a solid skin or conformal solids. Use `tri` or `quad-dominant`
+single free patch, an imprinted assembly of strictly convex planar panels with
+straight edges, a solid skin or conformal solids. Use `tri` or `quad-dominant`
 for dimension 2 and `auto`, `tet` or `hex-dominant` for dimension 3. STEP and IGES import in millimetres. BREP
 requires the actual coordinate unit (`mm`, `cm` or `m`). The worker preserves that unit.
 Independent interfaces and surface includes return errors.
@@ -146,7 +147,24 @@ Arbitrary polycube decomposition and the full [release matrix](docs/general-mesh
 remain open. The include lists one section per present volume type. See
 `verification.calculix.types` in the report and `type` for a single section.
 
-## Multi-patch products and measurements (GEN-06)
+## Adaptive surfaces and thin solids (GEN-07)
+
+Curved surface meshing can retry with finer local targets when sampled
+chords or facet centroids exceed their CAD budgets. See
+`support.surface_refinements` for the attempted targets. The verification
+denominator stays fixed. On thin products, prescribe equal divisions on
+the complete set of cross-wall curves to propagate the gap resolution
+into the surrounding mesh. Compatible curved `tet` products can use a
+body-centred subdivision, with the selected charts in `support.tet_products`.
+The output still contains triangles and tetrahedra at the requested order.
+
+For a sheet junction, imprint the common CAD edge before import. All
+incident panels must use that edge and its nodes, including midsides.
+Standalone wire generation and beam/truss includes remain unsupported.
+See the [wire audit](docs/general-mesher-architecture.md#standalone-wires-and-structural-members-gen-07-audit)
+for the outstanding checks. The separate `mesh_cad` return schema is unchanged.
+
+## Multi-patch products and measurements
 
 Logical caps can span adjacent tangent patches. The saved mesh keeps
 individual face and curve labels. `summary.hybrid.products` records the
@@ -160,6 +178,9 @@ python tools/benchmark_matrix.py --matrix --output build/matrix
 python tools/benchmark_matrix.py --full --output build/full
 ```
 
+The nine fixtures include an oblique sheet junction and a thin ribbed
+housing with a filleted flange and a through-bore. The runner reads the
+saved seam chains and samples cell crossings through both walls and the rib.
 Use a fresh output directory. Smoke uses linear interior cases and one
 measurement per resolution. Matrix covers both orders and both strategies
 on interior BREP cases, plus five measurements after each warm-up. Full

@@ -465,6 +465,8 @@ These are proposed release thresholds, fixed **before** measuring. Use independe
 | Conformal multi-solid manifold | 2–6 regions, sharp creases next to fillets with prescribed minimum material angle $\theta_{\min}$ (include $1^\circ$, $5^\circ$ and $30^\circ$), fillet radius/span 0.003–0.08, through-hole radius/span 0.005–0.05, triple lines | Shared interface IDs and opposite cycles, correct radial sectors, unchanged through-hole genera and material ownership. Verify the limiting sector and its metric bounds |
 | High-aspect-ratio channels | Length/hydraulic diameter 20–250, section aspect 1–12, varying bend and gap ratios | Connected passage, no opposite-wall weld, at least four intervals across the narrowest resolved passage |
 | Skewed non-orthogonal sweepable blocks | Shear 0.1–0.8, cap rotation 0–$\pi/3$, length/width 1–12, split and unsplit equivalent trims | Proved product structure, matching layer counts, at least 90% hex volume in hex-dominant mode on certified sweepable cases |
+| Imprinted sheet junction | Three panels, width 0.8–1.2, web height 0.30–0.55, web angle 60–90°, junction position 0.35–0.65 | One complete shared chain across all incident panels, including quadratic midsides. Reject duplicate seam coordinates or gaps |
+| Ribbed and flanged housing | Wall 0.08–0.12, flange fillet 0.05–0.09, bore radius 0.045–0.07, depth 0.24–0.40 | Preserve the bore and all six wall-end traces. Check at least three intervals across each wall and the internal rib, with paired interior faces at crossings |
 
 Run both orders, the general simplex strategy and the applicable quad or hybrid strategy. Test STEP and BREP encodings, plus IGES where its imported topology matches the declared input. Record topology lost on import as a failure of that input profile. Exercise both MSH versions and every advertised include profile. Hold seed and numerical options fixed across each transformation orbit. Add negative controls for an open solid skin, overlapping material interiors, conflicting shared divisions, a mismatched midside, the Stage 5 fold, and a changed asset byte. Require the corresponding rejection in every frame.
 
@@ -535,7 +537,37 @@ The dependency order is public contract and shared measurements → transactiona
 
 ### Phase 1 — One pipeline and dimensionless core
 
-**Implemented for MESHER-GEN-02.** The public facade and CLI publish conformal Tri3 and Tet4 in ASCII MSH 4.1 with optional C3D4 blocks. The linear profile supports planar and curved OCC carriers, including closed curves and periodic surfaces. A free sheet is currently limited to one patch. STEP/IGES use the SDK target unit and BREP requires a declaration. Unsupported request combinations fail in preflight. Unresolved geometric checks fail after isolated import.
+**Implemented for MESHER-GEN-02.** The public facade and CLI publish conformal Tri3 and Tet4 in ASCII MSH 4.1 with optional C3D4 blocks. The linear profile supports planar and curved OCC carriers, including closed curves and periodic surfaces. GEN-07 adds the imprinted planar sheet assemblies described below. STEP/IGES use the SDK target unit and BREP requires a declaration. Unsupported request combinations fail in preflight. Unresolved geometric checks fail after isolated import.
+
+#### Standalone wires and structural members (GEN-07 audit)
+
+The public contract remains dimensions 2 and 3. A dimension of 1 reaches
+`pipeline._validate` and returns `invalid_request` before import. CalculiX
+output requires dimension 3. The following dependencies must change together
+before a wire can be published and reopened safely.
+
+* `application/linear_pipeline.py` stages a surface or solid and reports
+  facet orientation. The `linear_cad` branch in `adapters/gmsh_worker.py`
+  delegates to `gmsh_linear._chart`, which requires faces, area-weighted
+  normalization and two non-collinear directions. A straight line supplies
+  none of these. The separate advanced worker also requires faces.
+* `msh_worker.ELEMENT_TYPES` and `adapters/msh_writer.py` already carry
+  Line2 and Line3 (Gmsh 1 and 8) through ASCII 4.1 and 2.2 with metadata.
+  `application/linear_verification.py` checks boundary chains, tangents,
+  deviation and shared midsides. It skips dimensions below two for domain
+  measures, element counts and quality. Quadratic report validation expects
+  surface or volume families. A wire needs a curve-only length scale,
+  endpoint/branch and loop incidence, per-curve lengths and a certificate
+  of nonvanishing oriented Line3 derivatives over the whole interval.
+* `include_types`, `write_include` and `_read_include` select volume cells.
+  `calculix_blocks` maps C3D families. A wire request must distinguish a
+  beam from a truss and specify the corresponding order, connectivity
+  permutation and inverse include verification. A geometric edge alone
+  cannot select a structural formulation.
+* The separate `mesh_cad` request, block and archive contracts still
+  describe surfaces and solids. Their two-node `boundary_edges` are
+  traces. Introducing independent members would require a versioned
+  change for downstream readers.
 
 1. The worker retains the conformal fragment correspondence, oriented incidence and unique patch masses and centers. The maximum distance on a pair of planar triangles occurs at a vertex pair by convexity in each argument. This gives the exact diameter of the piecewise planar support. Point clouds without face information use equal masses. The general sizing core evaluates curvature, angle, clearance, feature and local feature size caps and the finite cone envelope. For curved supports the diameter is a lower estimate from vertices, 65 samples per curved trim and a trimmed 9 × 9 UV grid per curved face. The report identifies the method. The median regular curvature sets an entity cap with a chord tolerance and turning angle at most 0.10 rad. The worker propagates caps onto shared traces and uses distance cones, local SDK curvature sizing and a finite floor at collapsed parameter lines. These estimates do not bound unsampled curvature.
 2. A proper frame comes from two independent support chords with entity-order tie breaking. Straight planar geometry uses a normalized polygonal chart. Curved geometry uses a scaled and rigidly transformed private OCC copy. For recognized analytic BREP records, rounding at ten decimals in this chart limits mesher sensitivity to import noise. Poles and unsupported encodings retain OCC precision. The worker checks incidence and transfers the mesh to the original model. It distinguishes the two endpoint parameters of a closed curve, checks monotone traces against CAD tangents and checks every triangle against its own projected centroid normal. A uniform reversal can correct a chart convention. Mixed signs fail. Verification after serialization checks node ownership, labels, trim chains, oriented skin incidence, interface signs, relative CAD measures and Euler characteristics including seam identifications and collapsed edges. The reported node residual and midpoint/centroid deviation use each entity's size cap, which may exceed the SDK field locally. Full symmetric distance and overlap proofs remain open.
@@ -969,6 +1001,67 @@ integer system for each surviving choice until feasible. Check actual
 strips and oriented coverage during realization and read-back. A failed
 realization releases the component rather than retrying geometric charts.
 The [benchmark record](benchmark-matrix-report.md) is not a release claim.
+
+#### Adaptive boundaries and tetrahedral products (GEN-07 / #18)
+
+Stage 2 measures provisional triangle centroids and curve chord midpoints
+on the unit-diameter CAD chart. For overrun factor $r>1$ reduce the
+generation pitch by $2^{-\lceil\log_2 r\rceil/2}$, consistent with quadratic
+sagitta decay. Propagate a failed face target to its free trims and regenerate
+at most three times. Prescribed counts stay fixed. Regular four-sided free
+patches pair opposing arc counts after tangent-plane turn and span checks.
+The original entity caps remain the denominators for restored CAD witnesses
+and saved-element verification, including after order elevation. A failed
+final check still rejects publication.
+
+Multi-panel free sheets require an edge-connected complex of simple convex
+planar polygons with straight traces. Pairwise separation must confine
+contact to the shared CAD incidence. A single imprinted edge may have more
+than two incident panels. Independent coincident edges, overlapping panels
+and ambiguous partial contacts fail closed. This proof does not extend to
+arbitrary curved panel assemblies.
+
+Independent curvature caps can leave adjacent directions on a thin wall
+much coarser than its prescribed gap resolution. Use the shortest normalized
+arc length per interval only when a complete set of uniform links matches
+the vertices of two disjoint rims bijectively. Bound the surrounding
+unstructured field by twice that pitch and sweep edge targets by 3.25 times
+the pitch, subject to curvature and user controls. Multiple prescribed
+directions may each supply a complete cover. For a curved tensor patch
+with sampled curvature magnitude $k$ and permitted sag $b$, the two
+directions share the budget, giving a trial pitch $\sqrt{4b/k}$ when $k>0$.
+In tapered gaps use the geometric mean of the extreme intervals as a
+lower target for the unpaired tetrahedral chart, still respecting the
+surface caps. Single-edge equalities
+use connected components with the largest required count or a consistent
+fixed count. Compound sums retain the integer program.
+
+For a single unlocked curved product with four-sided cap patches, explicit
+`tet` may use a body-centred lattice. In the absence of transverse seeds,
+limit spacing by the smallest cap and $V/A$ in the same normalized units.
+Join adjacent centres through each interior quadrilateral and cone the
+triangulated exterior to its owner. Even straight traces can use paired
+intervals on sufficiently wide charts only if the intermediate CAD nodes
+are restored throughout each incident edge star. Check reversed interior
+cycles, positive determinants, original patch labels and all saved divisions.
+Only tetrahedra enter the existing Stage 4 optimizer. Rejected products can
+retry ordinary unstructured fill. A failed hybrid component retains the
+existing conformal fallback policy and diagnostics.
+
+On a regular cylindrical strip, preserve circumferential curvature sampling
+and use up to three circumferential pitches along a straight ruling, capped by
+the global target. Grade the volume from the rims and the wall. A periodic
+grid reuses the same physical seam chain on both sides. Conflicting adjacent
+strip counts leave the original field in place. Complete products mesh only
+the traces and any unstructured source patches before constructing the walls.
+
+When closest-point projection leaves a face trim, test dyadic steps from
+the chord toward incident cell centres on that face. Accept only an in-trim
+projection within one quarter of the edge length. Damping and complete-star
+certification still apply. The Bernstein filter bounds candidate extrema,
+evaluates candidates with exact integer arithmetic and falls back to the
+full coefficient calculation when unresolved. Saved curved edge checks are
+batched by ownership. No percentile, deviation, sign or time limit changes.
 
 **Still open.** Single-band walls, maximal smooth groups and uniquely
 matched traces do not cover general polycubes, arbitrary partitions or

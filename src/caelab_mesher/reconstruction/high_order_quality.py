@@ -222,6 +222,103 @@ def _coefficients(family, points, normal):
 
 
 @lru_cache(None)
+def _extrema_table(family):
+    _, _, matrices, slots, weights, offsets, _ = _product_table(family)
+    flat = np.ravel_multi_index(slots, tuple(map(len, matrices)))
+    counts = np.diff(np.r_[offsets, len(weights)])
+    row_sum = max(abs(m).sum(axis=1).max() for m in matrices)
+    bits = 62 - (row_sum-1).bit_length()
+    # The multinomial product weights in each slot sum to the same integer.
+    sums = np.add.reduceat(weights, offsets)
+    if not np.all(sums == sums[0]) or sums[0] >= 2**53:
+        raise ValueError("Invalid Bernstein product weights")
+    guard = 64*np.finfo(float).eps*(counts.max()+32)*sums[0]
+    return [m.astype(np.int64) for m in matrices], bits, flat, counts, weights.astype(float), guard
+
+
+def _integer_derivatives(points, matrices, fixed, bits, common):
+    """Use an exact power-of-two grid per Cartesian component when it fits.
+
+    Each coordinate is below 2**bits on its grid. The matrix row 1-norm
+    bounds every integer partial sum by 2**62. Check representability
+    before using these products, retaining arbitrary precision otherwise.
+    """
+    shifts = bits-np.frexp(abs(points).max(axis=1))[1]
+    if (shifts < 0).any():
+        return None
+    scaled = np.ldexp(points, shifts[:, None])
+    p = scaled.astype(np.int64)
+    fits = (scaled == p).all(axis=(1, 2))
+    deriv = [(m @ p).astype(object) for m in fixed]
+    denominator = [common << int(total) for total in shifts.sum(axis=1)]
+    if not fits.all():
+        other, scale = _integers(points[~fits])
+        for i in np.flatnonzero(~fits):
+            denominator[i] = common*scale**3
+        for dst, m in zip(deriv, matrices):
+            values = m @ other
+            # Leave ample binary64 exponent range for the filter below.
+            if abs(values).max() > 2**300:
+                return None
+            dst[~fits] = values
+    return deriv, denominator
+
+
+def _positive_hull(family, points):
+    """Filter candidate extrema, then evaluate them with exact integers.
+
+    Subtract the same determinant from every coefficient. For control
+    vectors a,b,c and reference vectors A,B,C the difference is the sum
+    of det(a-A,b,c), det(A,b-B,c) and det(A,B,c-C). Form differences
+    *before* conversion, so the filter also separates almost affine nets.
+
+    Each expanded difference has 18 terms bounded by M**2 D, with M the
+    maximum entry and D the maximum difference. Each term sees at most
+    32 + slot size roundings including input conversion and reduction.
+    All nonzero intermediates have magnitude >= 1 (integer data). The
+    guard uses 64 eps per rounding times the sum of positive weights,
+    covering both extrema comparisons, including rounding of M, D and
+    the threshold. Floats never establish coefficient signs or bounds.
+    """
+    _, _, matrices, slots, weights, offsets, common = _product_table(family)
+    fixed, bits, flat, counts, wf, guard = _extrema_table(family)
+    data = _integer_derivatives(points, matrices, fixed, bits, common)
+    if data is None:
+        return None
+    deriv, denominator = data
+    a, b, c = [d.astype(float) for d in deriv]
+    da, db, dc = [(d-d[:, :1]).astype(float) for d in deriv]
+    magnitude = np.maximum.reduce([abs(x).max(axis=(1, 2)) for x in (a, b, c)])
+    delta = np.maximum.reduce([abs(x).max(axis=(1, 2)) for x in (da, db, dc)])
+    radius = guard*magnitude**2*delta
+    cross = np.cross(da[:, :, None], b[:, None]) + np.cross(a[:, :1], db)[:, None]
+    det = cross.reshape(len(points), -1, 3) @ c.transpose(0, 2, 1)
+    det += (np.cross(a[:, :1], b[:, :1])*dc).sum(axis=2)[:, None]
+    terms = np.take(det.reshape(len(points), -1), flat, axis=1)
+    estimate = np.add.reduceat(terms*wf, offsets, axis=1)
+    candidate = ((estimate <= (estimate.min(axis=1)+radius)[:, None]) |
+                 (estimate >= (estimate.max(axis=1)-radius)[:, None]))
+    # Constant integer derivative nets have identical coefficients.
+    candidate[delta == 0, 1:] = False
+    row, index = np.nonzero(candidate)
+    size = counts[index]
+    end = size.cumsum()
+    if end[-1] > 2048*len(points):
+        return None  # Many ties. Use the packed full convolution.
+    start = end-size
+    term = np.repeat(offsets[index]-start, size) + np.arange(end[-1])
+    cell = np.repeat(row, size)
+    (a, b, c), (d, e, f), (g, h, i) = [v[cell, j[term]].T for v, j in zip(deriv, slots)]
+    det = a*(e*i-f*h) + b*(f*g-d*i) + c*(d*h-e*g)
+    values = np.add.reduceat(det*weights[term], start)
+    if values.min() <= 0:
+        return None
+    first = np.r_[0, np.flatnonzero(np.diff(row))+1]
+    return tuple(np.array([v/q for v, q in zip(op.reduceat(values, first), denominator)])
+                 for op in (np.minimum, np.maximum))
+
+
+@lru_cache(None)
 def _split_table(grid, i, j):
     # Replace vertex i by (i+j)/2. Each occurrence in the blossom
     # contributes one independent binary choice (edge de Casteljau).
@@ -461,8 +558,6 @@ def _evaluate(family, points, normal, h, exact, max_depth):
     else:
         norm = np.ones(len(p))
         det = (area*j[:, :, 2]).sum(axis=2)
-    coeff, denominator = _coefficients(family, points, normal)
-    low, high = coeff.min(axis=1), coeff.max(axis=1)
     status = np.full(len(p), "positive", dtype="U10")
     subdivisions = np.zeros(len(p), int)
     gauss = det[:, corners:]
@@ -471,18 +566,25 @@ def _evaluate(family, points, normal, h, exact, max_depth):
     # Otherwise evaluate the full algebraic rule, also on explicit request
     # or when floating evaluation is close to cancellation.
     borderline = np.min(gauss, axis=1) <= 1e-10*np.max(abs(p), axis=(1, 2))**dim
-    escalate = (low <= 0) | borderline | exact
     scale = h**dim*norm
-    for i in np.flatnonzero(escalate):
-        if low[i] <= 0:
-            status[i], low[i], high[i], subdivisions[i] = _bound(family, coeff[i], max_depth)
-        for k, (sign, value) in enumerate(_exact_gauss(family, coeff[i], denominator)):
-            signs[i, k] = sign
-            gauss[i, k] = value/scale[i]
-            if sign <= 0:
-                status[i] = "invalid"
-    lower = np.array([v/denominator for v in low], float)/scale
-    upper = np.array([v/denominator for v in high], float)/scale
+    hull = _positive_hull(family, points) if dim == 3 and not exact and not borderline.any() else None
+    if hull is None:
+        coeff, denominator = _coefficients(family, points, normal)
+        low, high = coeff.min(axis=1), coeff.max(axis=1)
+        escalate = (low <= 0) | borderline | exact
+        for i in np.flatnonzero(escalate):
+            if low[i] <= 0:
+                status[i], low[i], high[i], subdivisions[i] = _bound(family, coeff[i], max_depth)
+            for k, (sign, value) in enumerate(_exact_gauss(family, coeff[i], denominator)):
+                signs[i, k] = sign
+                gauss[i, k] = value/scale[i]
+                if sign <= 0:
+                    status[i] = "invalid"
+        lower = np.array([v/denominator for v in low], float)/scale
+        upper = np.array([v/denominator for v in high], float)/scale
+    else:
+        escalate = np.zeros(len(p), bool)
+        lower, upper = (v/scale for v in hull)
     if dim == 3:
         measure = gauss @ weights
     a = correction @ j
@@ -490,7 +592,14 @@ def _evaluate(family, points, normal, h, exact, max_depth):
         a -= (a*n[:, :, None]).sum(axis=-1, keepdims=True)*n[:, :, None]
         divisor = (a*a).sum(axis=(-1,-2))
     else:
-        cof = np.cross(np.roll(a, -1, axis=2), np.roll(a, -2, axis=2))
+        # The corner and quadrature batches are large. Write each
+        # cofactor directly without two rolled copies of all Jacobians.
+        cof = np.empty_like(a)
+        for i in range(3):
+            x, y = a[:, :, (i+1) % 3], a[:, :, (i+2) % 3]
+            for col in range(3):
+                k, l = (col+1) % 3, (col+2) % 3
+                cof[:, :, i, col] = x[:, :, k]*y[:, :, l]-x[:, :, l]*y[:, :, k]
         divisor = np.linalg.norm(a, axis=(-1,-2))*np.linalg.norm(cof, axis=(-1,-2))
     sicn = _ratio(dim*np.linalg.det(correction)*det, divisor)
     j[:, :corners] = rays @ j[:, :corners]
@@ -545,7 +654,9 @@ def element_quality(family, points, *, normal=None, h=None, exact=False, max_dep
     h = np.broadcast_to(np.asarray(h, float), (len(p),))
     if not np.isfinite(h).all() or np.any(h <= 0):
         raise ValueError("Invalid local scale")
-    batch = 1024 if len(_FACTORS[family]) == 1 else 16
+    # Bound product-table temporaries for tensor nets and the 31-point
+    # derivative/quality arrays for tetrahedra.
+    batch = 1024 if family == "tri6" else 256 if family == "tet10" else 64
     chunks = []
     for start in range(0, len(p), batch):
         s = slice(start, start+batch)

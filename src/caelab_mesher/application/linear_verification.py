@@ -162,24 +162,37 @@ def _shared_edges(mesh, index, xyz, local_h, budget):
             or evidence["edges"] != len(edges)):
         raise ValueError("Invalid quadratic node inventory")
     max_gap = max_residual = max_carrier = 0.
+    owners = defaultdict(list)
     for (a, b), mid in edges.items():
         d, tag = mesh["node_entities"][str(mid)]
-        chord = xyz[index[a]] + .5*(xyz[index[b]]-xyz[index[a]])
-        target = chord if d == 3 else np.asarray(evidence["targets"][str(mid)])
-        alpha = evidence["factors"].get(str(mid), 1.)
-        if not 0 <= alpha <= 1:
-            raise ValueError("Invalid quadratic displacement factor")
-        actual = xyz[index[mid]]
+        owners[d, tag].append((index[a], index[b], index[mid], mid))
+    # The carrier scale is common to a block. Check every stored point
+    # again on each readback, without allocating three tiny norms per edge.
+    for (d, tag), group in owners.items():
         scale = local_h(d, tag)
-        residual = np.linalg.norm(actual-(chord+alpha*(target-chord)))/scale
-        gap = np.linalg.norm(actual-target)/scale
-        carrier = target if alpha == 1 else evidence["damped_projections"][str(mid)]
-        distance = np.linalg.norm(actual-carrier)/scale
-        if not np.isfinite(residual+gap+distance) or residual > 1e-7 or distance > min(1e-7, budget):
-            raise ValueError(f"Quadratic midpoint {mid} exceeds projection budget")
-        max_carrier = max(max_carrier, float(distance))
-        max_residual = max(max_residual, float(residual))
-        max_gap = max(max_gap, float(gap))
+        for start in range(0, len(group), 16384):
+            a, b, indices, ids = np.asarray(group[start:start+16384]).T
+            keys = list(map(str, ids.tolist()))
+            chord = xyz[a] + .5*(xyz[b]-xyz[a])
+            target = chord if d == 3 else np.asarray([evidence["targets"][k] for k in keys])
+            alpha = np.asarray([evidence["factors"].get(k, 1.) for k in keys])
+            if not np.all((0 <= alpha) & (alpha <= 1)):
+                raise ValueError("Invalid quadratic displacement factor")
+            actual = xyz[indices]
+            residual = np.linalg.norm(actual-(chord+alpha[:, None]*(target-chord)), axis=1)/scale
+            gap = np.linalg.norm(actual-target, axis=1)/scale
+            distance = gap.copy()
+            damped = np.flatnonzero(alpha != 1)
+            if len(damped):
+                projected = [evidence["damped_projections"][keys[i]] for i in damped]
+                distance[damped] = np.linalg.norm(actual[damped]-projected, axis=1)/scale
+            bad = (~np.isfinite(residual+gap+distance) | (residual > 1e-7)
+                   | (distance > min(1e-7, budget)))
+            if bad.any():
+                raise ValueError(f"Quadratic midpoint {ids[bad][0]} exceeds projection budget")
+            max_carrier = max(max_carrier, float(distance.max()))
+            max_residual = max(max_residual, float(residual.max()))
+            max_gap = max(max_gap, float(gap.max()))
     return {"rule": quadratic.RULE, "shared_edges": len(edges), "backtracking_steps": evidence["steps"],
             "redistributed_nodes": evidence["redistributed"],
             "damped_nodes": evidence["factors"], "max_target_gap_over_h": max_gap,
@@ -441,7 +454,8 @@ def verify(mesh, support, options):
     traces = {(d, t): c for (d, t, _), c in rows.items() if d < 2}
     lines = {t: c for (d, t), c in traces.items() if d == 1}
     _verify_controls(support, lines, options)
-    for tag, count in support.get("hybrid", {}).get("edge_divisions", {}).items():
+    divisions = support.get("tet_edge_divisions", support.get("hybrid", {}).get("edge_divisions", {}))
+    for tag, count in divisions.items():
         if len(lines.get(int(tag), ())) != count:
             raise ValueError(f"Sweep division count changed on saved curve {tag}")
     limits = support.get("applied_controls", {}).get("curvature", {})

@@ -1,5 +1,6 @@
 """Worker-only realization of product charts on the original trimmed supports."""
 from collections import defaultdict
+from dataclasses import replace
 from itertools import chain, combinations
 
 import numpy as np
@@ -10,7 +11,7 @@ from ..errors import MesherError
 from ..reconstruction.linear_quality import cell_measures, element_quality, sweep_distortion
 from ..reconstruction.quad_recombination import recombine
 from ..reconstruction.sweep_topology import components, joint_assignment, product_candidates
-from .occ_carriers import _project, face_normals
+from .occ_carriers import _project, face_normals, transverse_pitch
 
 
 def _locks(support):
@@ -37,15 +38,95 @@ def _smooth_edges(model, support):
                 yield edge, first, second
 
 
-def plan_sweeps(model, support, sizing, rejected):
+def _balanced_product(plan, lengths):
+    """Avoid forcing a nearly triangular cap into a tensor grid."""
+    def span(path):
+        return sum(lengths[abs(e)] for e in path)
+
+    def balanced(sides):
+        return all(max(span(a), span(b)) <= 4*min(span(a), span(b))
+                   for a, b in zip(sides[:2], sides[2:]))
+
+    patches = tuple(sides if balanced(sides) else () for sides in plan.patches)
+    links = [span(w.left) for w in plan.walls]
+    mismatch = max(links) > 4*min(links)
+    return replace(plan, patches=patches, sides=patches[0] if plan.sides else (),
+                   score=(int(mismatch), *plan.score))
+
+
+def plan_sweeps(model, support, sizing, rejected, *, simplex=False, curvature=None):
     """Reserve complete interface components. A released component retains its Tet4 skin."""
     reasons, methods, plans, counts = {}, {}, {}, {}
     seeds = support.get("applied_controls", {}).get("edge_divisions", {})
     fixed = {tag: seed["divisions"] for tag, seed in seeds.items()}
     lengths = support["lengths_rel"]
     caps = {tag: support.get("entity_caps_rel", {}).get(f"1:{tag}", sizing["h_max_rel"]) for tag in lengths}
+    # A common layer spacing must serve both the finest rim and the
+    # coarsest patch of a cap. Minimise the maximum log aspect ratio.
+    ruling_caps = {}
+    for face in support.get("ruled_grids", {}):
+        for edge in set(map(abs, support["trims"][face])) & set(support["lines"]):
+            pitch = np.sqrt(caps[edge]*sizing["h_max_rel"])
+            ruling_caps[edge] = min(pitch, ruling_caps.get(edge, sizing["h_max_rel"]))
+    caps.update(ruling_caps)
+    for shell in support["regions"].values():
+        pitch = transverse_pitch(support, shell)
+        if pitch is not None:
+            # A rectangular wall with aspect r has SICN 2r/(1+r²).
+            # Allow room for both rounding and obliquity below r = 4.2.
+            for f in shell:
+                bound = 3.25*pitch
+                k = (curvature or {}).get((2, abs(f)), 0.)*support["diameter"]
+                if k:
+                    # At the centre of a tensor cell the two normal sags
+                    # add. Budget half of the permitted sag per direction.
+                    key = f"2:{abs(f)}"
+                    limit = support["applied_controls"]["curvature"][key]["chord_over_h"]
+                    budget = support["entity_caps_rel"][key]*limit
+                    bound = min(bound, np.sqrt(4*budget/k))
+                for e in map(abs, support["trims"][abs(f)]):
+                    caps[e] = min(caps[e], bound)
+    if simplex:
+        # Match pitches of the three chart directions. A body centre
+        # provides a staggered intermediate plane between two grid levels.
+        if len(support["regions"]) != 1 or rejected or _locks(support):
+            return {}
+        region, = support["regions"]
+        pitch = transverse_pitch(support, support["regions"][region])
+        if fixed and pitch is None:
+            return {}
+        if pitch is not None:
+            def straight(edge):
+                a, b = (support["vertices"][v] for v in support["edges"][edge])
+                chord = np.linalg.norm(np.subtract(b, a))/support["diameter"]
+                return abs(chord-lengths[edge]) <= 1e-10*lengths[edge]
+
+            # On a narrow cap the two subdivided boundary strips can
+            # occupy the whole patch. Keep the original spacing there.
+            paired = (len({v for e in fixed for v in support["edges"][e]}) == 2*len(fixed)
+                      and all(n % 2 == 0 and straight(e) for e, n in fixed.items())
+                      and all(lengths[e] >= 4*3.25*pitch for e in lengths.keys()-fixed.keys()))
+            # Minimize the worst ratio to the two extreme gap intervals.
+            # An isotropic chart based only on the narrow side can create
+            # slivers where a tapered gap opens out.
+            largest = max(seed["arc_length_rel"]/seed["divisions"] for seed in seeds.values())
+            spacing = 3.25*pitch if paired else max(1.55*pitch, np.sqrt(pitch*largest))
+            if paired:
+                support["paired_traces"] = sorted(fixed)
+        else:
+            # One quarter of the mean intercept length 4V/A. An
+            # arbitrary split of a rim must not refine the entire body.
+            area = sum(support["areas"][abs(f)] for f in support["regions"][region])
+            spacing = min(min(caps.values()), support["volumes"][region]/(area*support["diameter"]))
+        spacing = max(spacing, sizing["h_min_rel"] or 0.)
+        caps = {e: min(cap, spacing) for e, cap in caps.items()}
     locked = _locks(support)
     support["smooth_edges"] = list(_smooth_edges(model, support))
+    natural = {}
+    if ruling_caps and not simplex and not rejected:
+        model.mesh.generate(1)
+        natural = {e: len(model.mesh.getElementsByType(1, e)[0]) for e in lengths}
+        model.mesh.clear()
     selected = {}
     for group in components(support["regions"]):
         options = {}
@@ -58,6 +139,11 @@ def plan_sweeps(model, support, sizing, rejected):
                 reasons[tag] = "Protected CAD entity requires the original trace or triangulation"
             else:
                 candidates = product_candidates(support, tag)
+                if ruling_caps:
+                    candidates = sorted((_balanced_product(plan, lengths) for plan in candidates),
+                                        key=lambda plan: plan.score)
+                if simplex:
+                    candidates = [p for p in candidates if all(p.patches)]
                 if candidates:
                     options[tag] = candidates
                 else:
@@ -65,6 +151,18 @@ def plan_sweeps(model, support, sizing, rejected):
         if len(options) == len(group):
             try:
                 chosen, proposed = joint_assignment(options, lengths, caps, {**counts, **fixed})
+                if natural:
+                    # Keep the graded trace where corresponding cap rims
+                    # agree. Uniform transfinite spacing can connect a
+                    # fine fillet directly to a distant corner.
+                    preference = caps.copy()
+                    for plan in chosen.values():
+                        if all(plan.patches):
+                            continue
+                        for wall in plan.walls:
+                            for e in map(abs, wall.bottom+wall.top):
+                                preference[e] = lengths[e]/natural[e]
+                    chosen, proposed = joint_assignment(options, lengths, preference, {**counts, **fixed})
             except ValueError as exc:
                 reasons.update(dict.fromkeys(group, str(exc)))
             else:
@@ -78,8 +176,10 @@ def plan_sweeps(model, support, sizing, rejected):
         for tag in group:
             reasons.setdefault(tag, "Shared interface requires conformal triangular fallback")
             methods[tag] = "tet_fallback"
+    if simplex and not plans:
+        return {}
     for edge, count in counts.items():
-        if edge not in fixed:
+        if edge not in fixed and natural.get(edge) != count:
             model.mesh.setTransfiniteCurve(edge, count+1)
     support["hybrid"] = {"region_strategies": methods, "fallback_reasons": reasons,
                          "edge_divisions": counts, "products": selected}
@@ -390,9 +490,29 @@ class _Charts:
                 sdk.addElementsByType(tag, kind, np.arange(first, first+len(rows)), rows.ravel())
                 first += len(rows)
 
+    def tetrahedralize(self, tag, bisected):
+        from ..reconstruction.product_tetrahedra import body_centred_split
 
-def build_hybrid(model, nodes, owners, support, sizing, plans, dimension):
+        bricks = self.blocks[3, tag][5]
+        centers = self.add(3, tag, self.points(bricks.ravel()).reshape(-1, 8, 3).mean(axis=1))
+        positions = np.empty((self.next, 3))
+        positions[list(self.nodes)] = list(self.nodes.values())
+        skin = {face: groups[3] for (dim, face), groups in self.blocks.items() if dim == 2}
+        cells, triangles = body_centred_split(positions, bricks, skin, centers, bisected)
+        self.blocks[3, tag] = {4: cells}
+        for face, patch in triangles.items():
+            self.blocks[2, face] = {2: patch}
+
+
+def build_hybrid(model, nodes, owners, support, sizing, plans, dimension, *, simplex=False):
     charts = _Charts(model, support, sizing, nodes, owners)
+    bisected = {}
+    if simplex:
+        for e in support.get("paired_traces", ()):
+            chain = charts.traces[e]
+            for a, mid, b in zip(chain[:-1:2], chain[1::2], chain[2::2], strict=True):
+                bisected[min(a, b), max(a, b)] = mid
+            charts.traces[e] = chain[::2]
     if dimension == 2:
         strategies = {}
         for face in support["areas"]:
@@ -406,6 +526,8 @@ def build_hybrid(model, nodes, owners, support, sizing, plans, dimension):
             try:
                 for tag in group:
                     charts.sweep(tag, plans[tag])
+                    if simplex:
+                        charts.tetrahedralize(tag, bisected)
                 for face in sorted({abs(f) for tag in group for f in support["regions"][tag]}):
                     charts.check_skin(face)
             except (ValueError, RuntimeError) as exc:

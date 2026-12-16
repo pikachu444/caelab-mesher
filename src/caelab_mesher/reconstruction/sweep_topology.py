@@ -5,8 +5,6 @@ from itertools import combinations
 from heapq import heappop, heappush
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import coo_matrix
 
 
 @dataclass(frozen=True)
@@ -304,9 +302,36 @@ def divisions(plans, lengths, caps, prescribed):
             equal.extend(zip(sides[:2], sides[2:]))
         equal.extend(((lower,), (upper,)) for lower, upper in plan.matches)
     tags = sorted({abs(e) for pair in equal for path in pair for e in path})
-    slot = {e: i for i, e in enumerate(tags)}
     n = len(tags)
     target = [max(1, round(round(lengths[e]/caps[e], 8))) for e in tags]
+    if all(len(a) == len(b) == 1 for a, b in equal):
+        # Each equality class has a single count x. Raising x by one changes
+        # its objective by k/(n+1) - 2*#(targets > x), for k <= n members.
+        # Thus the unique free optimum is the largest target in the class.
+        parent = {e: e for e in tags}
+
+        def root(edge):
+            while edge != parent[edge]:
+                parent[edge] = parent[parent[edge]]
+                edge = parent[edge]
+            return edge
+
+        for a, b in equal:
+            left, right = root(abs(a[0])), root(abs(b[0]))
+            parent[max(left, right)] = min(left, right)
+        fixed, largest = {}, {}
+        for edge, count in zip(tags, target):
+            group = root(edge)
+            largest[group] = max(largest.get(group, 0), count)
+            if edge in prescribed and fixed.setdefault(group, prescribed[edge]) != prescribed[edge]:
+                raise ValueError("Incompatible prescribed divisions on paired cap or linking paths")
+        largest.update(fixed)
+        return {e: largest[root(e)] for e in tags}
+
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    slot = {e: i for i, e in enumerate(tags)}
     # Each deviation variable bounds both signed residuals. Prefer refinement
     # over coarsening if compatible traces have different metric lengths.
     entries = []

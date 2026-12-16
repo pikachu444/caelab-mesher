@@ -103,8 +103,8 @@ def test_fixtures(gmsh_sdk, tmp_path, name):
     for key, vector in samples:
         spec = matrix.parameters(name, vector)
         witness = matrix.generate(tmp_path/f"{key}.brep", name, spec)
-        assert len(witness["incidence"]) == spec.get("regions", 1)
-        assert witness["dimension"] == (2 if name == "sheet" else 3)
+        assert len(witness["incidence"]) == spec.get("regions", spec.get("panels", 1))
+        assert witness["dimension"] == (2 if name in {"sheet", "tjunction"} else 3)
 
 
 def test_scaling_bounds():
@@ -131,8 +131,14 @@ def test_orbit_and_quantile_drift():
     assert len(frames) == 54 and {frame[0] for frame in frames} == {.01, 1., 100.}
     assert frames == list(matrix.frames())
     record = {metric: {"quantiles": [.5]*3} for metric in ("sj", "sicn", "distortion", "det_over_h_dim")}
+    record["count"] = 125
     base = dict(quality={"hex8": {"1": record}}, topology={}, fallback={}, deviation=.003)
     assert not matrix.drift(base, base)
     moved = json.loads(json.dumps(base))
     moved["quality"]["hex8"]["1"]["det_over_h_dim"]["quantiles"][1] = .511
     assert matrix.drift(base, moved) == ["hex8:1:det_over_h_dim"]
+    moved = json.loads(json.dumps(base))
+    moved["quality"]["hex8"]["1"]["count"] = 127
+    assert not matrix.drift(base, moved)
+    moved["quality"]["hex8"]["1"]["count"] = 128
+    assert matrix.drift(base, moved) == ["hex8:1:count"]

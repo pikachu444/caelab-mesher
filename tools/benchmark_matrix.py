@@ -1,6 +1,8 @@
 """Independent OCC fixtures and fresh-process Section 3 measurements."""
 import argparse
+from collections import Counter
 import hashlib
+from itertools import combinations
 import json
 import math
 import os
@@ -13,12 +15,15 @@ import time
 from importlib.metadata import version
 
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from scipy.spatial.distance import pdist
 from scipy.stats import qmc
 
 SEED = 1706
-FAMILIES = ("loft", "sheet", "shell", "manifold", "channel", "block", "split")
+FAMILIES = ("loft", "sheet", "shell", "manifold", "channel", "block", "split",
+            "tjunction", "ribbed_housing")
+SHEETS = {"sheet", "tjunction"}
 
 
 def vectors(seed=SEED):
@@ -43,6 +48,12 @@ def parameters(name, vector):
         return dict(ratio=20+230*first, aspect=1+11*second, bend=.3+third)
     if name in ("block", "split"):
         return dict(shear=.1+.7*first, twist=second*math.pi/3, length=1+11*third)
+    if name == "tjunction":
+        return dict(panels=3, width=.8+.4*first, height=.3+.25*second,
+                    angle=math.radians(60+30*third), offset=.35+.3*fourth)
+    if name == "ribbed_housing":
+        return dict(wall=.08+.04*first, fillet=.05+.04*second,
+                    bore=.045+.025*third, depth=.24+.16*fourth)
     raise ValueError(name)
 
 
@@ -107,6 +118,44 @@ def _channel(occ, spec):
     occ.revolve([(2, face)], 0, 0, 0, 0, 1, 0, spec["bend"])
 
 
+def _tjunction(occ, spec, scale):
+    """A folded web and both sides of the plate share one CAD edge."""
+    a, b = (occ.addPoint(0, y*scale, 0) for y in (0, spec["width"]))
+    seam = occ.addLine(a, b)
+    angle = spec["angle"]
+    for x, z in ((-spec["offset"], 0), (1-spec["offset"], 0),
+                 (spec["height"]*math.cos(angle), spec["height"]*math.sin(angle))):
+        c, d = (occ.addPoint(x*scale, y*scale, z*scale) for y in (spec["width"], 0))
+        loop = occ.addCurveLoop([seam, occ.addLine(b, c), occ.addLine(c, d), occ.addLine(d, a)])
+        occ.addPlaneSurface([loop])
+
+
+def _ribbed_housing(occ, spec, scale):
+    """Extruded open housing, with a bored mounting foot and a tangent root blend."""
+    t, r = spec["wall"], spec["fillet"]
+    outline = [(0, 0), (1.3, 0), (1.3, .23), (1+r, .23), (1, .23+r),
+               (1, .55), (1-t, .55), (1-t, t), (.5+t/2, t), (.5+t/2, .32),
+               (.5-t/2, .32), (.5-t/2, t), (t, t), (t, .55), (0, .55)]
+    points = [occ.addPoint(x*scale, y*scale, 0) for x, y in outline]
+    center = occ.addPoint((1+r)*scale, (.23+r)*scale, 0)
+    edges = [occ.addCircleArc(a, center, b) if i == 3 else occ.addLine(a, b)
+             for i, (a, b) in enumerate(zip(points, points[1:]+points[:1]))]
+    hole = occ.addCircle(1.15*scale, .115*scale, 0, spec["bore"]*scale)
+    face = occ.addPlaneSurface([occ.addCurveLoop(edges), occ.addCurveLoop([hole])])
+    occ.extrude([(2, face)], 0, 0, spec["depth"]*scale)
+
+
+def _wall_probes(spec, scale=1., rotation=None, shift=(0, 0, 0)):
+    """Cross each upright well away from roots, cut ends and curved carriers."""
+    t, depth = spec["wall"], spec["depth"]
+    points = np.array([[[x, y, depth*z], [x+t, y, depth*z]] for x, y, z in (
+        (0, .373, .417), (.5-t/2, .217, .531), (1-t, .429, .613))])
+    if rotation is not None:
+        axis = np.asarray(rotation[:3])
+        points = points @ Rotation.from_rotvec(rotation[3]*axis/np.linalg.norm(axis)).as_matrix().T
+    return (scale*(points+shift)).tolist()
+
+
 def generate(path, name, spec, scale=1., rotation=None, shift=(0, 0, 0)):
     import gmsh
     gmsh.initialize(readConfigFiles=False)
@@ -123,18 +172,24 @@ def generate(path, name, spec, scale=1., rotation=None, shift=(0, 0, 0)):
             _manifold(occ, spec)
         elif name == "channel":
             _channel(occ, spec)
+        elif name == "tjunction":
+            _tjunction(occ, spec, scale)
+        elif name == "ribbed_housing":
+            _ribbed_housing(occ, spec, scale)
         else:
             raise ValueError(name)
         occ.synchronize()
-        dimension = 2 if name == "sheet" else 3
+        dimension = 2 if name in SHEETS else 3
         entities = model.getEntities(dimension)
-        if len(entities) != spec.get("regions", 1):
+        if len(entities) != spec.get("regions", spec.get("panels", 1)):
             raise ValueError(f"Unexpected region count: {entities}")
         if dimension == 3:
             unused = [(2, face) for _, face in model.getEntities(2) if not len(model.getAdjacencies(2, face)[0])]
             occ.remove(unused, recursive=True)
             occ.synchronize()
-        if scale != 1:
+        # Construct the new fixtures at scale. OCC's general affine dilation
+        # rewrites analytic lines/planes as splines and changes their chart.
+        if scale != 1 and name not in ("tjunction", "ribbed_housing"):
             occ.dilate(entities, 0, 0, 0, scale, scale, scale)
         if rotation is not None:
             occ.rotate(entities, 0, 0, 0, *rotation)
@@ -152,8 +207,8 @@ def generate(path, name, spec, scale=1., rotation=None, shift=(0, 0, 0)):
         gmsh.finalize()
 
 
-def _intervals(path, name, spec):
-    if name not in ("shell", "channel"):
+def _intervals(path, name, spec, probes=()):
+    if name not in ("shell", "channel", "ribbed_housing"):
         return (), 0
     import gmsh
     gmsh.initialize(readConfigFiles=False)
@@ -164,9 +219,110 @@ def _intervals(path, name, spec):
         lengths = {tag: gmsh.model.occ.getMass(1, tag) for _, tag in gmsh.model.getEntities(1)}
         if name == "shell":
             return tuple(sorted(lengths, key=lengths.get)[:4]), 3
+        if name == "ribbed_housing":
+            thickness = np.linalg.norm(np.subtract(*probes[0]))
+            return tuple(tag for tag, length in lengths.items()
+                         if gmsh.model.getType(1, tag) == "Line"
+                         and np.isclose(length, thickness, atol=0, rtol=1e-7)), 3
         return tuple(tag for tag, length in lengths.items() if np.isclose(length, min(lengths.values()))), 4
     finally:
         gmsh.finalize()
+
+
+def _junction_audit(data, panels, order):
+    """Compare each panel's actual edge uses with the serialized Line2/3 chain."""
+    boundaries = {e["tag"]: set(map(abs, e["boundary_tags"])) for e in data["entities"]
+                  if e["dimension"] == 2}
+    if len(boundaries) != panels:
+        raise ValueError("Missing junction panel")
+    seam, = set.intersection(*boundaries.values())
+    line, = [b for b in data["blocks"] if b["dimension"] == 1 and b["entity_tag"] == seam]
+    edges = {tuple(sorted(row[:2])): row[2:] for row in line["connectivity"]}
+    ids = {i for row in line["connectivity"] for i in row}
+    if (line["order"] != order or len(edges) != len(line["ids"])
+            or len(ids) != order*len(edges)+1):
+        raise ValueError("Invalid shared line inventory")
+    points = np.asarray(data["nodes"]["coordinates"])
+    coordinates = dict(zip(data["nodes"]["ids"], points, strict=True))
+    degrees = Counter(node for edge in edges for node in edge)
+    start, end = (coordinates[node] for node, n in degrees.items() if n == 1)
+    length = np.linalg.norm(end-start)
+    order_along_seam = sorted(degrees, key=lambda node: (coordinates[node]-start) @ (end-start))
+    if {tuple(sorted(pair)) for pair in zip(order_along_seam, order_along_seam[1:])} != set(edges):
+        raise ValueError("Interrupted junction trace")
+    if cKDTree(points).query_pairs(length*1e-10):
+        raise ValueError("Duplicate coincident sheet nodes")
+    uses = {tag: Counter() for tag in boundaries}
+    nodes = {tag: set() for tag in boundaries}
+    for block in data["blocks"]:
+        if block["dimension"] != 2:
+            continue
+        tag = block["entity_tag"]
+        n = {2: 3, 9: 3, 3: 4, 16: 4}[block["element_type"]]
+        for row in block["connectivity"]:
+            nodes[tag].update(row)
+            for i in range(n):
+                edge = tuple(sorted((row[i], row[(i+1) % n])))
+                if edge in edges:
+                    if row[n+i:n+i+1] != edges[edge]:
+                        raise ValueError("Nonconformal junction midside")
+                    uses[tag][edge] += 1
+    if (any(counts != Counter(edges.keys()) for counts in uses.values())
+            or any(left & right != ids for left, right in combinations(nodes.values(), 2))):
+        raise ValueError("Panel gap or incorrect junction incidence")
+    return dict(panels=panels, seam=seam, intervals=len(edges), nodes=len(ids))
+
+
+def _wall_intervals(data, probes):
+    """Count corner-mesh cell crossings through the wall, rib and opposite wall.
+
+    Each interior crossing must have two owners of the same face, and only
+    the probe endpoints may hit the skin. Split quads on the same diagonal
+    from either owner. These are discrete samples, not a whole-wall proof.
+    """
+    from caelab_mesher.adapters.gmsh_quality import FAMILIES
+    nodes = dict(zip(data["nodes"]["ids"], data["nodes"]["coordinates"], strict=True))
+    hits = [dict() for _ in probes]
+    tol = 1e-8
+    for block in data["blocks"]:
+        if block["dimension"] != 3:
+            continue
+        faces = FAMILIES[block["element_type"]][1]
+        n = 1+max(map(max, faces))
+        cells = np.array([row[:n] for row in block["connectivity"]])
+        xyz = np.array([[nodes[i] for i in row] for row in cells])
+        low, high = xyz.min(axis=1), xyz.max(axis=1)
+        for (a, b), crossings in zip(np.asarray(probes), hits, strict=True):
+            width = np.linalg.norm(b-a)
+            direction = (b-a)/width
+            bounds = (low <= np.maximum(a, b)+tol*width) & (high >= np.minimum(a, b)-tol*width)
+            for cell in cells[bounds.all(axis=1)]:
+                for face in faces:
+                    ring = cell[list(face)]
+                    ring = np.roll(ring, -ring.argmin())
+                    key = tuple(sorted(ring))
+                    if key in crossings:
+                        crossings[key][1] += 1
+                        continue
+                    points = (np.array([nodes[i] for i in ring])-a)/width
+                    for j in range(1, len(points)-1):
+                        u, v = points[[j, j+1]]-points[0]
+                        system = np.column_stack((direction, -u, -v))
+                        if abs(np.linalg.det(system)) < 1e-14:
+                            continue
+                        t, p, q = np.linalg.solve(system, points[0])
+                        if -tol <= t <= 1+tol and min(p, q, 1-p-q) >= -tol:
+                            crossings[key] = [t, 1]
+                            break
+    counts = []
+    for crossings in hits:
+        events = sorted(crossings.values())
+        if (len(events) < 2 or abs(events[0][0]) > tol or abs(events[-1][0]-1) > tol
+                or [owners for _, owners in events] != [1]+[2]*(len(events)-2)+[1]
+                or np.min(np.diff([t for t, _ in events])) <= tol):
+            raise ValueError("Incomplete or ambiguous wall crossing")
+        counts.append(len(events)-1)
+    return counts
 
 
 def observe(job):
@@ -175,7 +331,7 @@ def observe(job):
     from caelab_mesher.reconstruction.mesh_controls import EdgeDivisionControl, MeshControls
     from caelab_mesher.reports import reopen_report
     path = Path(job["path"])
-    edges, minimum = _intervals(path, job["name"], job["spec"])
+    edges, minimum = _intervals(path, job["name"], job["spec"], job.get("probes"))
     controls = MeshControls(edge_divisions=(EdgeDivisionControl(edges, minimum),)) if edges else None
     dimension = job["dimension"]
     request = MeshRequest(path, Path(job["output"]), declared_unit="mm", dimension=dimension,
@@ -205,7 +361,7 @@ def observe(job):
     expected = job["spec"].get("regions", 1) if dimension == 3 else 0
     euler = sorted(topology["euler"]["regions"].values())
     expected_euler = [1]*expected
-    if job["name"] == "manifold":
+    if job["name"] in ("manifold", "ribbed_housing"):
         expected_euler[0] = 0
     gates = {"quality": minima["sj"] >= .025 and minima["sicn"] >= .025,
              "percentiles": not any(misses), "measure": error <= .005, "carrier": residual <= 1e-7,
@@ -216,10 +372,23 @@ def observe(job):
              "intervals": not minimum or (len(edges) >= 4 and min(intervals.values()) >= minimum)}
     if job["name"] in ("block", "split") and job["strategy"] == "hex-dominant":
         gates["hex"] = fraction >= .90
+    extra = {}
+    try:
+        if job["name"] == "tjunction":
+            extra["junction"] = _junction_audit(data, job["spec"]["panels"], job["order"])
+            family = "tri" if job["strategy"] == "tri" else "quad"
+            gates["panels"] = (set(topology["euler"]["surfaces"].values()) == {1}
+                               and any(key.startswith(family) for key in summary["quality"]))
+        if job["name"] == "ribbed_housing":
+            extra["wall_crossings"] = _wall_intervals(data, job["probes"])
+            gates["wall"] = len(edges) == 6 and min(extra["wall_crossings"]) >= minimum
+    except ValueError as exc:
+        gates["nonbulk"] = False
+        extra["audit_error"] = str(exc)
     return dict(seconds=elapsed, cells=cells, counts=summary["counts"], minima=minima, hex=fraction,
                 fallback=hybrid.get("fallback_reasons", {}), misses=misses, intervals=intervals,
                 topology=topology, quality=summary["quality"], measure=error, carrier=residual,
-                deviation=deviation, failed=[key for key, passed in gates.items() if not passed])
+                deviation=deviation, failed=[key for key, passed in gates.items() if not passed], **extra)
 
 
 def _worker(job):
@@ -230,10 +399,13 @@ def _worker(job):
     print(json.dumps(result, allow_nan=False))
 
 
-def _job(path, name, spec, strategy, order, size=.15, msh="4.1", suffix=""):
-    return dict(path=str(path), name=name, spec=spec, strategy=strategy, order=order, size=size, msh=msh,
-                dimension=2 if name == "sheet" else 3,
-                output=str(path.parent/f"{path.stem}-{strategy}-{order}-{msh}{suffix}"))
+def _job(path, name, spec, strategy, order, size=.15, msh="4.1", suffix="", transform=None):
+    job = dict(path=str(path), name=name, spec=spec, strategy=strategy, order=order, size=size, msh=msh,
+               dimension=2 if name in SHEETS else 3,
+               output=str(path.parent/f"{path.stem}-{strategy}-{order}-{msh}{suffix}"))
+    if name == "ribbed_housing":
+        job["probes"] = _wall_probes(spec, **(transform or {}))
+    return job
 
 
 def _windows_snapshot():
@@ -369,32 +541,42 @@ def scaling(folder, repeats=5):
 
 
 def markdown(report):
-    lines = ["# Section 3 observations — GEN-06", "",
-             f"Profile: `{report['mode']}`; seed {report['seed']}; {report['platform']}; {report['cpu']}.",
-             f"Python {report['python'].split()[0]}; {report['packages']}. Generator SHA-256: `{report['generator']}`.", "",
+    lines = ["# Section 3 observations — GEN-07", "",
+             f"Profile `{report['mode']}`, seed {report['seed']}, {report['platform']}, {report['cpu']}.",
+             f"Python {report['python'].split()[0]} with {report['packages']}. Generator SHA-256 `{report['generator']}`.", "",
              "**Not release qualified.** PASS covers measured checks only. Failed generation has no inferred metrics.",
-             "Misses are raw nearest-rank SJ/SICN failures (mesh/include); minima and maxima span both readbacks.",
-             "Sampled deviation and pipeline distortion are not continuous Hausdorff and independent min/max proofs.",
-             "Intervals count prescribed boundary traces, not an interior thickness or clearance proof.", "",
-             "| CAD | Strategy | Order | MSH | Cells | Hex volume | SJ / SICN / distortion minima | Measure error / residual | Misses | Observed checks / fallback |",
-             "|---|---|---:|---|---:|---:|---|---|---|---|"]
+             "Misses count raw nearest-rank SJ/SICN failures (mesh/include). Minima and maxima span both readbacks.",
+             "Continuous Hausdorff and independent distortion bounds remain unverified.",
+             "Seconds cover the mesh request through verified reopen. The timeout also includes process startup.",
+             "Intervals count prescribed boundary traces. Housing probes count corner-mesh cells",
+             "along three interior segments. These samples do not certify the entire wall.", "",
+             "| CAD | Strategy | Order | MSH | Cells | Seconds | Deviation/h | Hex volume | SJ / SICN / distortion minima | Measure error / residual | Misses | Observed checks / fallback |",
+             "|---|---|---:|---|---:|---:|---:|---:|---|---|---|---|"]
     for fixture in report["fixtures"]:
         if "error" in fixture:
             lines.append(f"| {Path(fixture['path']).name} | CAD FAIL: {fixture['error']} |")
     for row in report["rows"]:
-        outcome = "FAIL: "+", ".join(row["failed"]) if row["failed"] else "PASS"
+        outcome = "FAIL — "+", ".join(row["failed"]) if row["failed"] else "PASS"
         note = row.get("error", "; ".join(row.get("fallback", {}).values())).replace("|", "/").replace("\n", " ")
+        if "audit_error" in row:
+            note += " "+row["audit_error"].replace("|", "/")
+        if "junction" in row:
+            seam = row["junction"]
+            note += f" {seam['panels']} panels share {seam['intervals']} segments and {seam['nodes']} nodes"
+        if "wall_crossings" in row:
+            note += f" wall probes {row['wall_crossings']}, edge intervals {list(row['intervals'].values())}"
         minima = " / ".join(str(row["minima"][metric]) for metric in ("sj", "sicn", "distortion")) if "minima" in row else "—"
         misses = "/".join(str(len(group)) for group in row.get("misses", [])) or "—"
         lines.append(f"| {Path(row['path']).name} | {row['strategy']} | {row['order']} | {row['msh']} | "
-                     f"{row.get('cells', '—')} | {row.get('hex') if row.get('hex') is not None else '—'} | {minima} | "
+                     f"{row.get('cells', '—')} | {row.get('seconds', '—')} | {row.get('deviation', '—')} | "
+                     f"{row.get('hex') if row.get('hex') is not None else '—'} | {minima} | "
                      f"{row.get('measure', '—')} / {row.get('carrier', '—')} | {misses} | {outcome} {note} |")
     lines += ["", "## Scaling", "", "Fixed block, order 1, hex-dominant, MSH 4.1 with include. Fresh processes, one warm-up per level.",
-              "Elapsed seconds from mesh request through verified reopen. Peak bytes: maximum sampled sum of tree RSS (20 ms polling delay).",
+              "Peak bytes measure the maximum sampled sum of process-tree RSS with a 20 ms polling delay.",
               "MAD/median and peak spread/median must each be ≤ 0.10. At least five measurements required.", "",
               "~~~json", json.dumps(report["scaling"], indent=2), "~~~", "", "## Fixture parameters", ""]
     for fixture in report["fixtures"]:
-        lines.append(f"- {Path(fixture['path']).name}: {fixture['spec']}")
+        lines.append(f"- `{Path(fixture['path']).name}` — `{fixture['spec']}`")
         if "orbit" in fixture:
             lines.append(f"  Regenerated frames: {fixture['orbit']}")
     return "\n".join(lines)+"\n"
@@ -419,10 +601,13 @@ def drift(base, other):
         return ["topology/strategy drift"]
     failed = []
     for family, tags in base["quality"].items():
+        if tags.keys() != other["quality"][family].keys():
+            return ["entity coverage drift"]
         for tag, record in tags.items():
-            actual = other["quality"][family].get(tag)
-            if not actual:
-                return ["missing entity"]
+            actual = other["quality"][family][tag]
+            n, m = record["count"], actual["count"]
+            if (n == 0) != (m == 0) or abs(m-n) > max(1, n//50):
+                failed.append(f"{family}:{tag}:count")
             for metric in ("sj", "sicn", "distortion", "det_over_h_dim"):
                 relative = metric == "det_over_h_dim"
                 if not np.allclose(actual[metric]["quantiles"], record[metric]["quantiles"],
@@ -453,7 +638,8 @@ def orbit(folder, fixture, jobs):
                 total += len(jobs)
                 continue
             for base in jobs:
-                job = _job(moved, name, spec, base["strategy"], base["order"], msh=base["msh"], suffix=path.suffix)
+                job = _job(moved, name, spec, base["strategy"], base["order"], msh=base["msh"],
+                           suffix=path.suffix, transform=transform)
                 result = isolated(job, monitor=False)
                 result["failed"].extend(drift(base, result))
                 total += 1
@@ -487,7 +673,7 @@ def campaign(folder, mode, repeats):
                     save()
                     continue
                 first = len(report["rows"])
-                strategies = ("tri", "quad-dominant") if name == "sheet" else ("tet", "hex-dominant")
+                strategies = ("tri", "quad-dominant") if name in SHEETS else ("tet", "hex-dominant")
                 for strategy in strategies:
                     for order in ([1] if mode == "smoke" else [1, 2]):
                         for msh in (["4.1", "2.2"] if mode == "full" else ["4.1"]):

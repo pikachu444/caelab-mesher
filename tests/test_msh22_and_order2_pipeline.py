@@ -214,8 +214,8 @@ def test_forced_invalid_projection_backtracks_on_live_shared_mesh(tmp_path, gmsh
         original = elevation._face_targets
         injected = []
 
-        def perturb(model, tag, chords):
-            target = original(model, tag, chords)
+        def perturb(model, tag, chords, *, incident=None):
+            target = original(model, tag, chords, incident=incident)
             if not injected:
                 target[0] = target[-1]
                 injected.append(True)
