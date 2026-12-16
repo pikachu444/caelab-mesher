@@ -18,7 +18,8 @@ from .occ_sweep import build_hybrid, plan_sweeps
 from .quadratic_elevation import ELEVATION, elevate
 from .occ_carriers import (
     acute_sectors, configure_sizing, grade_acute_traces, oriented_triangles,
-    projection_witnesses, samples,
+    periodic_grids, projection_witnesses, samples, seed_regular_sheet, surface_feedback,
+    validate_sheet_incidence,
 )
 
 
@@ -42,8 +43,6 @@ def _chart(model, dimension, sizing, controls=None, *, sweep=False):
     vertices, edges, faces, solids = tags
     if not faces or (dimension == 3 and not solids):
         raise ValueError("Missing CAD support for requested dimension")
-    if not solids and len(faces) > 1:
-        raise ValueError("Unimprinted multi-patch sheets require a shared trace proof")
     lines = [t for t in edges if model.getType(1, t) == "Line"]
     planes = [t for t in faces if model.getType(2, t) == "Plane"]
 
@@ -90,7 +89,9 @@ def _chart(model, dimension, sizing, controls=None, *, sweep=False):
                "areas": dict(zip(faces, areas)), "centers": dict(zip(faces, centers)),
                "normals": normals, "regions": owners,
                "volumes": {t: model.occ.getMass(3, t) for t in solids}}
-    if sweep:
+    if not solids and len(faces) > 1:
+        validate_sheet_incidence(model, support)
+    if sweep or controls:
         support["lengths_rel"] = {t: model.occ.getMass(1, t)/norm.diameter for t in edges}
     support["sectors"] = acute_sectors(model, support)
     if controls is not None:
@@ -233,7 +234,7 @@ def _canonical_coefficients(path):
     path.write_text("\n".join(lines)+"\n", encoding="ascii")
 
 
-def _stage4(model, controls, swept=()):
+def _stage4(model, controls, swept=(), *, chart=None):
     """Optimize in the intrinsic chart. Only volume blocks and free nodes can change."""
     regions_to_fill = [tag for _, tag in sorted(model.getEntities(3)) if tag not in swept]
     if not regions_to_fill:
@@ -243,6 +244,9 @@ def _stage4(model, controls, swept=()):
     order = np.argsort(ids)
     tags = ids[order]
     xyz = coordinates.reshape(-1, 3)[order]
+    if chart is not None:
+        norm, frame, restored = chart
+        xyz = norm.normalize(xyz) @ frame.T
 
     def local(nodes):
         indices = np.searchsorted(tags, nodes)
@@ -271,7 +275,11 @@ def _stage4(model, controls, swept=()):
     if set(changed) & mesh.locked_vertices:
         raise ValueError("Stage 4 moved a fixed CAD node")
     for i in changed:
-        sdk.setNode(int(tags[i]), mesh.points[i], [])
+        point = mesh.points[i]
+        if chart is not None:
+            point = norm.restore(point @ frame)
+            restored[int(tags[i])] = point.tolist()
+        sdk.setNode(int(tags[i]), point, [])
     if result.flips_2_3 + result.flips_3_2 + result.flips_4_4 + result.ring_flips:
         # Retain the lower-dimensional element tags. Allocate any extra
         # tetrahedra above the entire SDK inventory before clearing volumes.
@@ -307,7 +315,8 @@ def generate_linear(gmsh, request, preparation):
     strategy = request.get("strategy", "auto")
     sweep = strategy == "hex-dominant"
     hybrid = sweep or strategy == "quad-dominant"
-    norm, frame, support, curvature = _chart(model, dimension, sizing, controls, sweep=sweep)
+    norm, frame, support, curvature = _chart(model, dimension, sizing, controls,
+                                             sweep=sweep or strategy == "tet")
     h = sizing_envelope(sizing["h_max_rel"], h_min=sizing["h_min_rel"])
     optimization = {"Mesh.Optimize": 1, "Mesh.OptimizeNetgen": 0, "Mesh.OptimizeThreshold": .5}
     for option, value in optimization.items():
@@ -317,28 +326,67 @@ def generate_linear(gmsh, request, preparation):
         gmsh.option.setNumber("Mesh." + key, value)
     if curvature:
         _occ_chart(gmsh, Path(request["output_dir"])/"support.brep", norm, frame, support)
-    if curvature or (controls and controls.entity_sizing):
-        lower = configure_sizing(gmsh, support, sizing, curvature, controls)
+    targets = {}
+    if curvature or (controls and (controls.entity_sizing or controls.edge_divisions)):
+        lower = configure_sizing(gmsh, support, sizing, curvature, controls, targets=targets)
     fixed = apply_seeds(model, support)
-    plans = plan_sweeps(model, support, sizing, request.get("fallback", {})) if sweep else {}
+    simplex = (strategy == "tet" and bool(curvature) and not support["collapsed"]
+               and not (controls and (controls.entity_sizing or controls.washers)))
+    plans = (plan_sweeps(model, support, sizing, request.get("fallback", {}),
+                         simplex=simplex, curvature=curvature)
+             if sweep or simplex else {})
+    simplex = simplex and bool(plans)
+    if strategy == "tet" and request.get("fallback"):
+        support["product_rejections"] = request["fallback"]
     try:
         if curvature:
             mesh_fans(gmsh, support, sizing, lower)
+            if not plans:
+                periodic_grids(gmsh, support)
         grade_acute_traces(model, support["sectors"], fixed)
-        model.mesh.generate(2 if sweep and len(plans) == len(support["regions"]) else dimension)
+        if curvature and not plans and not support.get("radial_faces"):
+            for attempt in range(4):
+                if (dimension == 2 and not support["regions"] and len(support["areas"]) == 1
+                        and not support["planes"] and not controls and not sizing["h_min_rel"]):
+                    seed_regular_sheet(model, support, targets)
+                model.mesh.generate(2)
+                if attempt == 3 or not surface_feedback(model, support, sizing, targets, fixed):
+                    break
+                model.mesh.clear()
+                periodic_grids(gmsh, support)
+                grade_acute_traces(model, support["sectors"], fixed)
+        # Complete four-sided products use only their shared CAD traces.
+        # Generating and immediately discarding an isotropic wall mesh can
+        # otherwise dominate both memory and time on long thin products.
+        if plans and len(plans) == len(support["regions"]):
+            model.mesh.generate(1)
+            free = {face for plan in plans.values() for face, sides in zip(plan.source_faces, plan.patches)
+                    if not sides}
+            if free:
+                model.setVisibility([(2, tag) for tag in support["areas"] if tag not in free], 0)
+                gmsh.option.setNumber("Mesh.MeshOnlyVisible", 1)
+                model.mesh.generate(2)
+                gmsh.option.setNumber("Mesh.MeshOnlyVisible", 0)
+        else:
+            model.mesh.generate(dimension)
         if dimension == 3 and support.get("radial_faces"):
             # Nearly coplanar pairs of ring edges can bound sliver tetrahedra.
             # Revisit the volume cavities with the same fixed-boundary optimizer.
             optimization["volume_iterations"] = 3
             model.mesh.optimize("", niter=optimization["volume_iterations"])
-        if dimension == 3:
+        if dimension == 3 and not simplex:
             optimization["stage4"] = _stage4(model, controls, plans)
-        if not hybrid:
+        if not hybrid and not simplex:
             quality = inspect_mesh_quality(gmsh)
         quadratic = request.get("order", 1) == 2
         nodes, owners = _restore(model, source, norm, frame, support)
-        if hybrid:
-            build_hybrid(model, nodes, owners, support, sizing, plans, dimension)
+        if hybrid or simplex:
+            build_hybrid(model, nodes, owners, support, sizing, plans, dimension, simplex=simplex)
+            if simplex:
+                optimization["stage4"] = _stage4(model, controls, chart=(norm, frame, nodes))
+                product = support.pop("hybrid")
+                support["tet_products"] = product["products"]
+                support["tet_edge_divisions"] = product["edge_divisions"]
             quality = inspect_mesh_quality(gmsh)
         if any(q["invalid_element_ids"] for q in quality["by_type"].values()):
             raise ValueError("Nonpositive SDK quality on mesh")

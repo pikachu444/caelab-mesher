@@ -12,10 +12,32 @@ ELEVATION = {1: (8, "line3", 2), 2: (9, "tri6", 3), 3: (16, "quad8", 4),
              4: (11, "tet10", 4), 5: (17, "hex20", 8), 6: (18, "wedge15", 6)}
 
 
-def _face_targets(model, tag, chords):
+def _face_targets(model, tag, chords, *, incident=None):
     xyz, uv = _project(model, tag, chords)
-    if not np.isfinite(xyz).all() or model.isInside(2, tag, uv, True) != len(chords):
+    if not np.isfinite(xyz).all() or not np.isfinite(uv).all():
+        raise ValueError(f"Nonfinite quadratic projection on face {tag}")
+    if model.isInside(2, tag, uv, True) == len(chords):
+        return xyz
+    if incident is None:
         raise ValueError(f"Quadratic projection outside trimmed CAD face {tag}")
+    # A closest point on the supporting surface need not lie in the
+    # trim. Backtrack towards the incident cells' certified interior
+    # samples. Never attach a face node to a neighbouring edge or patch.
+    for i, pair in enumerate(uv.reshape(-1, 2)):
+        if model.isInside(2, tag, pair, True):
+            continue
+        centers, radius = incident(i)
+        for step in range(10, 0, -1):
+            proposals = chords[i]+(centers-chords[i])*2.**-step
+            projected, params = _project(model, tag, proposals)
+            distance = np.linalg.norm(projected-chords[i], axis=1)
+            valid = [j for j, point in enumerate(params.reshape(-1, 2))
+                     if distance[j] <= radius and model.isInside(2, tag, point, True)]
+            if valid:
+                xyz[i] = projected[min(valid, key=distance.__getitem__)]
+                break
+        else:
+            raise ValueError(f"Quadratic projection outside trimmed CAD face {tag}")
     return xyz
 
 
@@ -122,12 +144,24 @@ def elevate(model, nodes, owners, support, witnesses, dimension, h):
     straight = xyz[a] + .5*(xyz[b]-xyz[a])
     target = straight.copy()
     groups = []
+    projected_faces = set()
     for dim, tag, kind, _, rows in blocks:
         indices = np.asarray(by_owner[dim, tag], int)-first
         if dim == 1 and witnesses:
             target[rows[:, 2]-first] = witnesses["edges"][tag]["midpoints"]
-        if dim == 2 and len(indices):
-            target[indices] = _face_targets(model, tag, straight[indices])
+        if dim == 2 and len(indices) and tag not in projected_faces:
+            def incident(i):
+                index = indices[i]
+                centers = []
+                for d, face, k, _, cells in blocks:
+                    if (d, face) == (2, tag):
+                        count = ELEVATION[k][2]
+                        uses = np.any(cells[:, count:] == first+index, axis=1)
+                        centers.extend(xyz[cells[uses, :count]].mean(axis=1))
+                return np.asarray(centers), .25*np.linalg.norm(xyz[a[index]]-xyz[b[index]])
+
+            target[indices] = _face_targets(model, tag, straight[indices], incident=incident)
+            projected_faces.add(tag)
         if dim >= 2:
             normal = None
             if dim == 2:

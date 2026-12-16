@@ -75,3 +75,10 @@
 - 면 연결 성분의 후보 순위와 분할 제약은 함께 푼다. 탐색 한도나 인증 실패 시 사면체 대체 사유를 기록한다. 형상 이름과 절대 좌표를 후보 선택에 쓰지 않는다.
 - `tools/benchmark_matrix.py`의 원자료와 `docs/benchmark-matrix-report.md`를 구분한다. 시간 초과·대체·백분위수 미달을 생략하지 않는다. 단일 표본과 미측정 작업량을 3절 출시 통과로 보고하지 않는다.
 - `tests/test_multipatch_and_benchmarks.py`와 기존 혼합 메시·의존 경계·금지 표식 시험을 함께 실행한다.
+
+## MESHER-GEN-07 / Issue #18
+
+- 곡면을 다시 분할할 때 생성 목표와 검증 분모를 구분한다. 원래 개체별 크기 상한과 지정한 분할 수, 회전각, CAD 오차 한도를 유지한다. 얇은 벽의 간격은 두 경계의 꼭짓점을 일대일로 연결하는 균일 분할 경로 전체에서 구한다.
+- 사면체 제품 격자는 공유면 순환, 전체 모서리 스타와 저장한 분할 수를 검사하고 기존 Stage 4를 거친다. 원기둥의 주기 이음선과 여러 판이 만나는 공유 곡선은 중점까지 같은 노드 ID를 사용한다. 곡면 트림을 벗어난 중점은 같은 면 안에서만 다시 투영한다.
+- `tests/test_adaptive_products.py`, `tests/test_product_tetrahedra.py`, `tests/test_sweep_divisions.py`, `tests/test_bernstein_extrema.py`, `tests/test_sheet_incidence.py`, `tests/test_nonbulk_benchmarks.py`와 기존 회귀 시험을 함께 실행한다. 9개 형상군의 내부 표본과 전체 출시 기준을 구분한다. 벽 단면 표본으로 전체 두께의 해상도를 단정하지 않는다.
+- 독립 1차원 생성과 보·트러스 출력의 미구현 범위는 설계 문서 4절에 기록한다. 기존 경계선 요소와 `mesh_cad` 반환 형식을 유지한다.

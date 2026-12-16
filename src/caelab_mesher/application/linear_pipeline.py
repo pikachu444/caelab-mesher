@@ -25,7 +25,7 @@ def generate(source, output, options, unit, checkpoint, event):
                     seed=options["seed"], order=options["order"], strategy=options["strategy"],
                     controls=options.get("controls"), fallback=fallback, cancel_event=event)
             except GmshBackendError as exc:
-                if exc.code != "sweep_rejected" or options["strategy"] != "hex-dominant":
+                if exc.code != "sweep_rejected" or options["strategy"] not in ("hex-dominant", "tet"):
                     raise
                 rejected = exc.details["worker_details"]["regions"]
                 if not set(rejected).difference(fallback):
@@ -38,6 +38,7 @@ def generate(source, output, options, unit, checkpoint, event):
                 raise MesherError("resource_limit", "Element budget exceeded", {"elements": count})
             swept = [tag for tag, method in raw["support"].get("hybrid", {}).get("region_strategies", {}).items()
                      if method.startswith("swept")]
+            swept.extend(raw["support"].get("tet_products", {}))
             try:
                 summary = verify(mesh, raw["support"], options)
             except ValueError as exc:
