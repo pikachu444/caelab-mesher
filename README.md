@@ -239,6 +239,11 @@ caelab-mesher mesh domain.step -o screened --controls-file controls.json --crite
 caelab-mesher reopen --verify-assets screened
 ```
 
+If the only control on straight-edged planar geometry is a single edge
+division, Gmsh keeps its default boundary size interpolation and enforces
+the requested segment count. Entity sizing and complete sets of cross-wall
+divisions can also control the surrounding mesh.
+
 Omit `circumferential_divisions` on a washer to select an even segment count
 from the rim's turning and chord limits. An explicit count remains fixed and
 can fail verification. Global curvature rules also refine local high-curvature

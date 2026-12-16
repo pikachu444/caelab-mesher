@@ -15,6 +15,7 @@ from caelab_mesher.reconstruction.mesh_controls import (
     CurvatureControl, EdgeDivisionControl, EntitySizingControl, FeatureProtectionControl,
     MeshControls, WasherControl,
 )
+from caelab_mesher.reconstruction.quality_criteria import criteria_preset
 from caelab_mesher.reports import reopen_report
 from conftest import write_box_step
 from test_invariance_laws import ROTATIONS, SCALES, SHIFTS, _compare_regeneration
@@ -113,6 +114,39 @@ def test_serialized_count_check():
         _verify_controls(support, {7: range(4)}, options)
         with pytest.raises(ValueError, match="segments"):
             _verify_controls(support, {7: range(3)}, options)
+
+
+@pytest.mark.gmsh
+def test_planar_edge_divisions_with_strict_structural_criteria(gmsh_sdk, tmp_path):
+    source = write_box_step(gmsh_sdk, tmp_path/"box.step", size=(10., 10., 10.))
+    request = MeshRequest(source, tmp_path/"mesh", dimension=3, strategy="tet", order=1,
+                          sizing=Sizing(.25), seed=42, controls=MeshControls((EdgeDivisionControl((1,), 4),)),
+                          criteria=replace(criteria_preset("calculix_structural"), strict=True))
+    result = mesh(request)
+    assert reopen_report(result.report_path, verify_assets=True).accepted
+    evaluation = result.summary["criteria_evaluation"]
+    assert evaluation["criteria_name"] == "calculix_structural"
+    assert evaluation["off_count"] == 0
+    assert evaluation["metrics"]["aspect_ratio"]["max"] < 5.
+    assert evaluation["metrics"]["skew_deg"]["max"] < 60.
+    blocks = read_msh(result.mesh_path)["blocks"]
+    edge, = [b for b in blocks if b["dimension"] == 1 and b["entity_tag"] == 1]
+    assert len(edge["connectivity"]) == 4
+
+
+@pytest.mark.gmsh
+def test_planar_transverse_divisions_refine_free_edges(gmsh_sdk, tmp_path):
+    span, thickness, divisions = 10., 4., 4
+    source = write_box_step(gmsh_sdk, tmp_path/"plate.step", size=(span, span, thickness))
+    links = (1, 3, 5, 7)
+    controls = MeshControls((EdgeDivisionControl(links, divisions),))
+    result = mesh(MeshRequest(source, tmp_path/"mesh", strategy="tet", sizing=Sizing(.25), controls=controls))
+    counts = {b["entity_tag"]: len(b["connectivity"]) for b in read_msh(result.mesh_path)["blocks"]
+              if b["dimension"] == 1}
+    assert all(counts[tag] == divisions for tag in links)
+    # A complete cover limits the free edge pitch to twice the cross-wall interval.
+    pitch = 2 * thickness / divisions
+    assert min(n for tag, n in counts.items() if tag not in links) >= math.ceil(span / pitch)
 
 
 def _through_hole(gmsh, path, s, rotation):

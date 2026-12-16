@@ -314,6 +314,13 @@ def configure_sizing(gmsh, support, sizing, curvature, controls=None, *, targets
                 for dim, tags in ((1, edges), (2, faces), (3, [region])):
                     for tag in tags:
                         targets[dim, tag] = min(pitch, targets.get((dim, tag), h))
+    support["min_cap_rel"] = min([h, *caps.values(), *(key[0] for key in sources)])
+    support["entity_caps_rel"] = {f"{d}:{t}": value for (d, t), value in caps.items()}
+    if not caps and not sources and not targets:
+        # apply_seeds installs the transfinite counts separately. Without a
+        # sizing field, keep Gmsh's boundary interpolation and uniform bounds.
+        return h
+
     fields = gmsh.model.mesh.field
     cones = []
     for (cap, slope, width), entities in sorted(sources.items()):
@@ -336,8 +343,6 @@ def configure_sizing(gmsh, support, sizing, curvature, controls=None, *, targets
                               ("DistMax", width+(h-cap)/slope)):
             fields.setNumber(cone, option, value)
         cones.append(cone)
-    support["min_cap_rel"] = min([h, *caps.values(), *(key[0] for key in sources)])
-    support["entity_caps_rel"] = {f"{d}:{t}": value for (d, t), value in caps.items()}
     # Two dyadic levels below a regular cap. At rank loss terminate the
     # smooth curvature estimate at the local floor, without a point sink.
     lower = max(sizing["h_min_rel"] or 0., min([support["min_cap_rel"], *targets.values()])/4)
