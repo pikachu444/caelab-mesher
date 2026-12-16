@@ -57,7 +57,8 @@ def _write_part(stream, part, cancel):
         for i in range(0, len(nodes), 4096):
             check_cancelled(cancel)
             block = nodes[i:i+4096]
-            stream.write(ccx_element_block(np.arange(start+i, start+i+len(block)), block, spaces=False))
+            stream.write(ccx_element_block(np.arange(start+i, start+i+len(block)), block,
+                                           spaces=False, gmsh_type=kind))
     for face, chunks in sorted(face_nodes.items()):
         check_cancelled(cancel)
         stream.write(f"*NSET,NSET=CAD_FACE_{face + 1}\n")

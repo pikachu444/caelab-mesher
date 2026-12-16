@@ -336,7 +336,8 @@ def observe(job):
     dimension = job["dimension"]
     request = MeshRequest(path, Path(job["output"]), declared_unit="mm", dimension=dimension,
                           strategy=job["strategy"], order=job["order"], sizing=Sizing(job["size"], .01),
-                          msh_version=job["msh"], calculix=dimension == 3, seed=SEED, controls=controls)
+                          msh_version=job["msh"], calculix=dimension == 3, seed=SEED, controls=controls,
+                          allow_pyramids=job.get("allow_pyramids", False))
     start = time.perf_counter()
     result = mesh(request)
     if not reopen_report(request.output, verify_assets=True).accepted:
@@ -386,7 +387,8 @@ def observe(job):
         gates["nonbulk"] = False
         extra["audit_error"] = str(exc)
     return dict(seconds=elapsed, cells=cells, counts=summary["counts"], minima=minima, hex=fraction,
-                fallback=hybrid.get("fallback_reasons", {}), misses=misses, intervals=intervals,
+                fallback=hybrid.get("fallback_reasons", {}), methods=hybrid.get("region_strategies", {}),
+                misses=misses, intervals=intervals,
                 topology=topology, quality=summary["quality"], measure=error, carrier=residual,
                 deviation=deviation, failed=[key for key, passed in gates.items() if not passed], **extra)
 
@@ -541,7 +543,7 @@ def scaling(folder, repeats=5):
 
 
 def markdown(report):
-    lines = ["# Section 3 observations — GEN-07", "",
+    lines = ["# Section 3 observations", "",
              f"Profile `{report['mode']}`, seed {report['seed']}, {report['platform']}, {report['cpu']}.",
              f"Python {report['python'].split()[0]} with {report['packages']}. Generator SHA-256 `{report['generator']}`.", "",
              "**Not release qualified.** PASS covers measured checks only. Failed generation has no inferred metrics.",

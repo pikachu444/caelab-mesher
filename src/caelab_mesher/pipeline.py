@@ -40,6 +40,7 @@ class MeshRequest:
     budget: int | None = None
     controls: MeshControls | Mapping | None = None
     criteria: QualityCriteria | str | Mapping | None = None
+    allow_pyramids: bool = False
 
 
 def _convert(value, mapping, sequence):
@@ -96,10 +97,13 @@ def _validate(r):
         value = getattr(r, name)
         if type(value) is not type(choices[0]) or value not in choices:
             raise MesherError("unsupported_profile", f"Unsupported {name}, expected one of {choices}")
-    for name, choices in (("strategy", strategies), ("calculix", (True, False))):
+    for name, choices in (("strategy", strategies), ("calculix", (True, False)),
+                          ("allow_pyramids", (True, False))):
         value = getattr(r, name)
         if type(value) is not type(choices[0]) or value not in choices:
             raise MesherError("invalid_request", f"Invalid {name}", {"allowed": list(choices)})
+    if r.allow_pyramids and r.strategy != "hex-dominant":
+        raise MesherError("unsupported_profile", "allow_pyramids requires 3D hex-dominant meshing")
     if type(r.seed) is not int or not 0 <= r.seed < 2**31:
         raise MesherError("invalid_request", "Seed must be a nonnegative signed 32-bit integer")
     if r.budget is not None and (type(r.budget) is not int or r.budget <= 0):

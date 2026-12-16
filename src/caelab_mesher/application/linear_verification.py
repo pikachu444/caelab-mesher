@@ -5,14 +5,16 @@ from math import asin, ceil, radians, tau
 
 import numpy as np
 
-from ..adapters.calculix_blocks import CCX_ORDER, CCX_TYPES, ccx_element_block, ccx_node_block
+from ..adapters.calculix_blocks import C3D5_WARNING, CCX_ORDER, CCX_TYPES, ccx_element_block, ccx_node_block
 from ..adapters.gmsh_quality import FAMILIES
 from ..adapters.msh_worker import ELEMENT_TYPES
 from ..adapters.msh_writer import read_msh_package
 from ..adapters.quadratic_elevation import ELEVATION
 from ..errors import MesherError
 from ..reconstruction import high_order_quality as quadratic
-from ..reconstruction.linear_quality import CornerLimit, cell_measures, corner_attainment, element_quality, sweep_distortion
+from ..reconstruction.linear_quality import (
+    CornerLimit, cell_measures, corner_attainment, element_quality, pyramid_distortion, sweep_distortion,
+)
 from ..reconstruction.mesh_controls import MeshControls
 from ..reconstruction.quality_criteria import QualityCriteria, metrics_from_quality, summarize_criteria
 from ..reconstruction.mesh_complex import _FACES, _parity, _require_single_component
@@ -21,11 +23,16 @@ from ..reconstruction.mesh_complex import _skin_incidence as _tet_skin
 _LINEAR = {target: kind for kind, (target, _, _) in ELEVATION.items()}
 
 
-def _blocks(mesh, order):
+def _blocks(mesh, order, *, allow_pyramids=False):
     by_key = {}
     allowed = {15, *_LINEAR} if order == 2 else {15, *ELEVATION, 7}
     for block in mesh["blocks"]:
         kind, dim = block["element_type"], block["dimension"]
+        if kind in (7, 14, 19) or block.get("element_name", "").lower().startswith("pyramid"):
+            if allow_pyramids is not True:
+                raise MesherError("verification_failed", "Pyramid elements require allow_pyramids=True")
+            if kind != 7 or order != 1:
+                raise MesherError("unsupported_profile", "Quadratic pyramid transitions are unsupported")
         key = dim, block["entity_tag"], kind
         if (kind not in allowed or key in by_key or not block["ids"]
                 or len(block["ids"]) != len(block["connectivity"])
@@ -36,7 +43,7 @@ def _blocks(mesh, order):
     return by_key
 
 
-def read_candidate(path, generated, order=1):
+def read_candidate(path, generated, order=1, *, allow_pyramids=False):
     mesh = read_msh_package(path)
     ids = mesh["nodes"]["ids"]
     if (mesh["format_version"] != "4.1" or set(map(str, ids)) != set(generated["nodes"])
@@ -46,7 +53,7 @@ def read_candidate(path, generated, order=1):
     original = np.array([generated["nodes"][str(i)] for i in ids])
     if np.max(np.linalg.norm(points - original, axis=1)) / generated["support"]["diameter"] > 1e-10:
         raise ValueError("MSH coordinates changed in serialization")
-    blocks = _blocks(mesh, order)
+    blocks = _blocks(mesh, order, allow_pyramids=allow_pyramids)
     saved = {key: (b["ids"], b["connectivity"]) for key, b in blocks.items() if key[0]}
     expected = {(b["dimension"], b["entity_tag"], b["element_type"]): (b["ids"], b["connectivity"])
                 for b in generated["blocks"]}
@@ -61,7 +68,7 @@ def include_types(mesh):
     return [CCX_TYPES[k] for k in sorted({b["element_type"] for b in mesh["blocks"] if b["dimension"] == 3})]
 
 
-def _read_include(path, mesh):
+def _read_include(path, mesh, *, allow_pyramids=False):
     """Read our free-format subset, retaining the association of every ID with its type."""
     lines = iter(path.read_text(encoding="ascii").splitlines())
     if next(lines, None) != "*NODE":
@@ -71,11 +78,17 @@ def _read_include(path, mesh):
     inverse = {k: np.argsort(order).tolist() for k, order in CCX_ORDER.items()}
     kind, pending = None, []
     for line in lines:
+        if line == "** " + C3D5_WARNING:
+            if allow_pyramids is not True:
+                raise ValueError("Unexpected C3D5 interchange warning")
+            continue
         if line.startswith("*"):
             header = line.replace(" ", "").split("=")
             if pending or len(header) != 2 or header[0] != "*ELEMENT,TYPE" or header[1] not in types:
                 raise ValueError("Invalid CalculiX element header or truncated continuation")
             kind = types[header[1]]
+            if kind == 7 and allow_pyramids is not True:
+                raise ValueError("Unexpected C3D5 section")
             if kind in seen:
                 raise ValueError("Repeated CalculiX element section")
             seen.add(kind)
@@ -117,21 +130,26 @@ def _read_include(path, mesh):
     return {**mesh, "blocks": parsed, "nodes": {**mesh["nodes"], "coordinates": [nodes[i] for i in ids]}}
 
 
-def write_include(path, mesh):
+def write_include(path, mesh, *, allow_pyramids=False):
     nodes = mesh["nodes"]
     text, rounded = ccx_node_block(nodes["ids"], nodes["coordinates"])
     groups = defaultdict(list)
     for b in mesh["blocks"]:
         if b["dimension"] == 3:
             groups[b["element_type"]].append(b)
+    if 7 in groups and allow_pyramids is not True:
+        raise MesherError("verification_failed", "C3D5 export requires allow_pyramids=True")
     with path.open("w", encoding="ascii", newline="\n") as stream:
         stream.write("*NODE\n" + text)
+        if 7 in groups:
+            stream.write("** " + C3D5_WARNING + "\n")
         for kind, blocks in sorted(groups.items()):
             header = "*ELEMENT,TYPE=C3D4" if kind == 4 else f"*ELEMENT, TYPE={CCX_TYPES[kind]}"
             stream.write(header+"\n")
             for block in blocks:
-                stream.write(ccx_element_block(block["ids"], block["connectivity"], gmsh_type=kind))
-    parsed = _read_include(path, mesh)
+                stream.write(ccx_element_block(block["ids"], block["connectivity"], gmsh_type=kind,
+                                               allow_pyramids=allow_pyramids))
+    parsed = _read_include(path, mesh, allow_pyramids=allow_pyramids)
     if not np.array_equal(rounded, parsed["nodes"]["coordinates"]):
         raise ValueError("Changed CalculiX coordinates")
     return parsed
@@ -421,6 +439,8 @@ def _criteria_summary(evaluations, criteria):
 
 def verify(mesh, support, options):
     """Check every labelled patch and region, including restored CAD measures."""
+    order = options.get("order", 1)
+    blocks = _blocks(mesh, order, allow_pyramids=options.get("allow_pyramids", False))
     length = support["diameter"]
     h = length * options["sizing"]["h_max_rel"]
     def local_h(dim, tag):
@@ -429,10 +449,6 @@ def verify(mesh, support, options):
     ids = mesh["nodes"]["ids"]
     xyz = np.asarray(mesh["nodes"]["coordinates"])
     index = {i: j for j, i in enumerate(ids)}
-    order = options.get("order", 1)
-    blocks = _blocks(mesh, order)
-    if options.get("calculix") and any(kind == 7 for _, _, kind in blocks):
-        raise ValueError("Pyramid5 has no supported CalculiX include type")
     full_rows = {k: np.array([[index[i] for i in row] for row in b["connectivity"]])
                  for k, b in blocks.items()}
     curved = order == 2
@@ -512,6 +528,14 @@ def verify(mesh, support, options):
     for face, patch in patches.items():
         euler["surfaces"][str(face)] = _trace(face, patch, lines, support)
     for tag, groups in volumes.items():
+        kinds = {kind for kind, _ in groups}
+        method = support.get("hybrid", {}).get("region_strategies", {}).get(str(tag))
+        if options.get("allow_pyramids") and (method == "tet_fallback" or kinds == {4}):
+            raise MesherError("verification_failed", f"Missing hybrid interior on region {tag}")
+        if 7 in kinds or method == "hex_core":
+            if (options.get("strategy") != "hex-dominant" or method != "hex_core"
+                    or kinds != {4, 5, 7}):
+                raise ValueError(f"Expected a conforming Hex8/Pyramid5/Tet4 interior on region {tag}")
         faces = [abs(f) for f in support["regions"][str(tag)]]
         chi, relative = _skin_incidence(groups, [p for f in faces for p in patches[f]])
         euler["regions"][str(tag)] = _region_euler(chi, faces, support)
@@ -571,6 +595,8 @@ def verify(mesh, support, options):
         q = element_quality(family, normalized, normal=normal)
         _admit(q, proofs, block["ids"], family, tag, records)
         distortion = sweep_distortion(family, normalized, q) if linear in (5, 6) else np.ones(len(cells))
+        if linear == 7:
+            distortion = pyramid_distortion(normalized, q)
         linear_family = family
         if curved:
             family = FAMILIES[kind][0]
@@ -620,6 +646,14 @@ def verify(mesh, support, options):
         ratio = sum(parts.values())/measure
         if not np.isfinite(ratio) or abs(ratio-1) > .005:
             raise ValueError(f"CAD measure ratio {ratio} on entity {(dim, tag)}")
+        if "pyramid5" in parts:
+            from .field_hex import verify_interior
+
+            faces = support["regions"][str(tag)]
+            skin = [patch for f in faces for patch in patches[abs(f)]]
+            evidence = support["hybrid"]["interiors"][str(tag)]
+            verify_interior(volumes[tag], skin, (xyz-support["centroid"])/length,
+                            evidence, sum(parts.values())/length**3)
         for family in parts:
             quality[family][str(tag)]["relative_measure_error"] = float(abs(ratio-1))
     if not np.isfinite(max_residual) or max_residual > min(1e-7, options["sizing"]["deviation_over_h"]):

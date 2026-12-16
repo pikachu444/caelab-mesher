@@ -254,6 +254,33 @@ def write_linear_report(folder, report):
     return digest
 
 
+def _check_interiors(data, cores, path):
+    """Bind each reported transition to its own accepted cell and face counts."""
+    summary, support = data["summary"], data["support"]
+    try:
+        interiors, quality = summary["hybrid"]["interiors"], summary["quality"]
+        if (set(interiors) != cores or interiors != support["hybrid"]["interiors"]
+                or set(quality["pyramid5"]) != cores or set(quality["tet4"]) != cores
+                or data["certification"]["optimization"]["stage4"]["tetrahedra_after"] != summary["counts"]["tet4"]):
+            _fail("Missing hybrid interior evidence.", path)
+        for family in ("tet4", "hex8", "pyramid5"):
+            counts = [record["count"] for record in quality[family].values()]
+            if any(type(n) is not int or n <= 0 for n in counts) or sum(counts) != summary["counts"][family]:
+                _fail("Inconsistent hybrid family count.", path)
+        for tag in cores:
+            record = interiors[tag]
+            faces = record["interfaces"]
+            pyramids = quality["pyramid5"][tag]["count"]
+            triangles = sum(quality["tri3"][str(abs(f))]["count"] for f in support["regions"][tag])
+            if (not record["sweep_rejection"] or not 0 < record["faceted_volume_rel"] < math.inf
+                    or record["core"]["core_voxels"] != quality["hex8"][tag]["count"]
+                    or faces["external_triangle_faces"] != triangles
+                    or faces["hex_pyramid_faces"] != pyramids or faces["pyramid_tet_faces"] != 4*pyramids):
+                _fail("Inconsistent hybrid interior evidence.", path)
+    except (KeyError, TypeError, AttributeError):
+        _fail("Missing hybrid interior evidence.", path)
+
+
 def _linear_assets(source, folder, name, data, verify):
     path = source.label(name)
     if (not isinstance(data, dict) or data.get("schema") != LINEAR_SCHEMA
@@ -301,11 +328,16 @@ def _linear_assets(source, folder, name, data, verify):
     surfaces = {"tri6", "quad8"} if order == 2 else {"tri3", "quad4"}
     volumes = ({"tet10": "C3D10", "hex20": "C3D20", "wedge15": "C3D15"} if order == 2
                else {"tet4": "C3D4", "hex8": "C3D8", "wedge6": "C3D6"})
+    pyramids = options.get("allow_pyramids", False)
+    if type(pyramids) is not bool or (pyramids and (not solid or strategy != "hex-dominant")):
+        _fail("Invalid pyramid policy.", path)
+    if pyramids and order == 1:
+        volumes["pyramid5"] = "C3D5"
+    if isinstance(counts, dict) and any(str(k).startswith("pyramid") and k not in volumes for k in counts):
+        _fail("Pyramid family conflicts with the element policy.", path)
     if hybrid:
         info = summary.get("hybrid")
         allowed = surfaces | (set(volumes) if solid else set())
-        if order == 1 and solid and not options.get("calculix"):
-            allowed.add("pyramid5")
         if (not isinstance(info, dict) or info.get("strategy") != strategy or data.get("strategy") != strategy
                 or solid != (strategy == "hex-dominant") or not isinstance(counts, dict)
                 or not set(counts) <= allowed or not set(counts) & surfaces
@@ -319,18 +351,26 @@ def _linear_assets(source, folder, name, data, verify):
         methods = info["region_strategies"]
         support = data.get("support")
         allowed_methods = {"swept_hex", "swept_wedge", "tet_fallback"} if solid else {"quad_recombined", "tri_retained"}
+        cores = {tag for tag, method in methods.items() if method == "hex_core"}
+        if pyramids and order == 1:
+            allowed_methods.add("hex_core")
         if (not isinstance(support, dict) or not isinstance(support.get("hybrid"), dict)
                 or any(info.get(k) != support["hybrid"].get(k) for k in ("region_strategies", "fallback_reasons"))
                 or not methods or set(methods) != set(support.get("regions" if solid else "areas", {}))
                 or not all(isinstance(v, str) and v in allowed_methods for v in methods.values())
                 or (info["hex_volume_fraction"] > 0) != bool({"hex8", "hex20"} & counts.keys())
+                or (cores and info["hex_volume_fraction"] >= 1)
                 or (info["quad_area_fraction"] > 0 and not {"quad4", "quad8"} & counts.keys())
-                or ("swept_hex" in methods.values()) != (info["hex_volume_fraction"] > 0)
-                or ("tet_fallback" in methods.values()) != bool({"tet4", "tet10"} & counts.keys())
+                or bool(cores or "swept_hex" in methods.values()) != (info["hex_volume_fraction"] > 0)
+                or bool(cores or "tet_fallback" in methods.values()) != bool({"tet4", "tet10"} & counts.keys())
+                or bool(cores) != ("pyramid5" in counts)
+                or (pyramids and "tet_fallback" in methods.values())
                 or (not solid and ("quad_recombined" in methods.values()) != (info["quad_area_fraction"] > 0))
                 or set(info["fallback_reasons"]) != {k for k, v in methods.items() if v == "tet_fallback"}
                 or not all(isinstance(v, str) and v for v in info["fallback_reasons"].values())):
             _fail("Incomplete hybrid region coverage.", path)
+        if cores:
+            _check_interiors(data, cores, path)
     if order == 2:
         audit = summary.get("high_order")
         if (not isinstance(audit, dict) or not isinstance(counts, dict)
@@ -347,6 +387,7 @@ def _linear_assets(source, folder, name, data, verify):
                 or (order == 2 and (not isinstance(ccx.get("high_order"), dict)
                                     or ccx["high_order"].get("certified_cells") != sum(counts.values())))
                 or not isinstance(check, dict) or check.get("types", [check.get("type")]) != types
+                or ("C3D5" in types and check.get("requires_pyramid_reader") is not True)
                 or (len(types) == 1 and check.get("type") != types[0])
                 or check.get("connectivity_bijection") is not True or check.get("positive_jacobians") is not True):
             _fail("Incomplete CalculiX read-back verification.", path)

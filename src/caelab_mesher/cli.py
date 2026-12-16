@@ -89,6 +89,7 @@ def _mesh(args):
     request = MeshRequest(args.source, args.output, dimension=args.dimension, strategy=args.strategy,
                           interfaces=args.interfaces, sizing=sizing, order=args.order,
                           msh_version=args.msh_version, calculix=args.calculix, seed=args.seed,
+                          allow_pyramids=args.allow_pyramids,
                           declared_unit=args.unit, budget=args.budget,
                           controls=_json_object(args.controls_file),
                           criteria=args.criteria_profile if args.criteria_file is None
@@ -140,6 +141,8 @@ def _main(argv, parser_type):
     generate.add_argument("--order", type=int, default=1, help="1 (linear) or 2 (shared quadratic edges)")
     generate.add_argument("--msh-version", default="4.1", help="ASCII 4.1 or 2.2 with a metadata sidecar")
     generate.add_argument("--calculix", action="store_true", help="write a CalculiX volume include, grouped by element type")
+    generate.add_argument("--allow-pyramids", action="store_true",
+                          help="allow linear interior transitions for hex-dominant solids (C3D5 requires a pyramid-capable INP reader)")
     generate.add_argument("--seed", type=int, default=0)
     generate.add_argument("--unit")
     generate.add_argument("--controls-file", metavar="PATH", help="JSON CAD mesh controls")

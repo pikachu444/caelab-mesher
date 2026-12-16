@@ -27,6 +27,7 @@ def request_data(tmp_path):
     {"dimension": True}, {"dimension": 1}, {"dimension": 2}, {"dimension": 2, "strategy": "tet"},
     {"dimension": 2, "strategy": "hex-dominant"}, {"strategy": "tri"}, {"strategy": "quad-dominant"},
     {"strategy": "other"}, {"interfaces": "independent"}, {"interfaces": "unknown"},
+    {"strategy": "hybrid"}, {"allow_pyramids": 1}, {"strategy": "tri", "dimension": 2, "allow_pyramids": True},
     {"order": False}, {"order": 3}, {"msh_version": "4.0"},
     {"dimension": 2, "strategy": "tri", "calculix": True}, {"calculix": 1}, {"seed": -1},
     {"budget": 0}, {"declared_unit": "m"}, {"declared_unit": "ft"}, {"sizing": Sizing(h_min_rel=.1)},

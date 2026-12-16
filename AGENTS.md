@@ -82,3 +82,10 @@
 - 사면체 제품 격자는 공유면 순환, 전체 모서리 스타와 저장한 분할 수를 검사하고 기존 Stage 4를 거친다. 원기둥의 주기 이음선과 여러 판이 만나는 공유 곡선은 중점까지 같은 노드 ID를 사용한다. 곡면 트림을 벗어난 중점은 같은 면 안에서만 다시 투영한다.
 - `tests/test_adaptive_products.py`, `tests/test_product_tetrahedra.py`, `tests/test_sweep_divisions.py`, `tests/test_bernstein_extrema.py`, `tests/test_sheet_incidence.py`, `tests/test_nonbulk_benchmarks.py`와 기존 회귀 시험을 함께 실행한다. 9개 형상군의 내부 표본과 전체 출시 기준을 구분한다. 벽 단면 표본으로 전체 두께의 해상도를 단정하지 않는다.
 - 독립 1차원 생성과 보·트러스 출력의 미구현 범위는 설계 문서 4절에 기록한다. 기존 경계선 요소와 `mesh_cad` 반환 형식을 유지한다.
+
+## MESHER-GEN-08 / Issue #20
+
+- `MeshRequest.allow_pyramids`의 기본값은 `False`다. 3차원 `hex-dominant`에서만 활성화하며 정합 스윕부터 시도한다. 기본 경로에서는 피라미드를 거부하고 스윕이 불가능한 영역은 기존 사면체 대체 경로를 유지한다.
+- 활성화한 경우 스윕하지 못한 1차 영역마다 원래 CAD 삼각형과 공유 노드를 고정한다. Hex8·Pyramid5·Tet4가 모두 있어야 한다. 코어 인증 실패나 2차 피라미드 요청은 명시적으로 거부한다. Stage 4에서는 사면체만 변경한다.
+- 저장한 MSH와 반올림한 INP에서 면 순환, 개체별 소유권, 부호, 체적과 인터페이스 개수를 검증한다. C3D5는 해당 형식을 읽을 수 있는 프로그램과의 교환용이다. 기본 CalculiX 2.24에서는 지원하지 않으므로 경고를 유지한다.
+- `tests/test_unified_solid_hybrid.py`의 두 MSH 형식, 좌표 변환, 공유면과 거부 시험을 공개 계약·불변성·의존 경계·금지 표식 시험과 함께 실행한다. 벤치마크에서는 스윕과 내부 코어 실측치를 구분한다.

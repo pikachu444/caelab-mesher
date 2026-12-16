@@ -102,6 +102,16 @@ def cell_measures(family, points):
     return weight*_det(j).mean(axis=1)
 
 
+def pyramid_distortion(points, quality):
+    """The desingularized bilinear determinant attains its extrema at base corners."""
+    corners = points[:, PYRAMID_BASE]
+    det = _det(corners[:, :, 1:] - corners[:, :, :1])
+    ratio = det.min(axis=1) / det.max(axis=1)
+    if not np.isfinite(ratio).all() or np.any(ratio < .10) or np.any(quality.sj < .025):
+        raise ValueError("Failed pyramid5 signed quality or determinant distortion")
+    return ratio
+
+
 def sweep_distortion(family, points, quality):
     """Bound the minimum determinant relative to its mean on the unit reference prism."""
     if family not in ("hex8", "wedge6"):

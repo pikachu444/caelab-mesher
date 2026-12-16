@@ -10,7 +10,7 @@ from caelab_mesher.pipeline import MeshRequest, Sizing, mesh
 from caelab_mesher.reconstruction.dimensionless_core import (
     graded_sizes, normalization, sizing_envelope, transport,
 )
-from caelab_mesher.reconstruction.linear_quality import CornerLimit, corner_attainment, element_quality
+from caelab_mesher.reconstruction.linear_quality import CornerLimit, corner_attainment, element_quality, pyramid_distortion
 
 SCALES = (.01, 1., 100.)
 ROTATIONS = [np.eye(3), Rotation.from_rotvec([0, 0, np.pi/2]).as_matrix(),
@@ -56,6 +56,9 @@ def test_transport(scale, rotation, shift):
             np.testing.assert_allclose(getattr(other, key), getattr(q, key), atol=1e-12, rtol=0)
         dim = 2 if family in ("Tri3", "Quad4") else 3
         np.testing.assert_allclose(other.determinant_lower/scale**dim, q.determinant_lower, rtol=1e-12)
+        if family == "Pyramid5":
+            np.testing.assert_allclose(pyramid_distortion(moved[None], other), pyramid_distortion(p[None], q),
+                                       atol=1e-12, rtol=0)
     faces = [[0, 1, 2], [0, 2, 3], [1, 2, 4]]
     a, b = normalization(p, faces), normalization(moved, faces)
     assert b.diameter == pytest.approx(scale*a.diameter, rel=1e-12, abs=0)
