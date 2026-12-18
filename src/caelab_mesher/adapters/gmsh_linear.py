@@ -14,6 +14,7 @@ from .gmsh_quality import inspect_mesh_quality
 from .gmsh_wedge import planar_wedges
 from .linear_controls import apply_seeds, resolve_controls
 from .occ_fans import mesh_fans
+from .occ_layers import Layers
 from .occ_sweep import build_hybrid, plan_sweeps
 from .quadratic_elevation import ELEVATION, elevate
 from .occ_carriers import (
@@ -366,10 +367,17 @@ def generate_linear(gmsh, request, preparation):
         # Complete four-sided products use only their shared CAD traces.
         # Generating and immediately discarding an isotropic wall mesh can
         # otherwise dominate both memory and time on long thin products.
-        if plans and len(plans) == len(support["regions"]):
+        if (plans and len(plans) == len(support["regions"])
+                and all(isinstance(p, Layers) for p in plans.values())):
+            # Imprinted trims acquire new intersections. Only the CAD
+            # vertices survive unchanged from the independent charts.
+            for i, tag in enumerate(support["vertices"], 1):
+                model.mesh.addNodes(0, tag, [i], model.getValue(0, tag, []))
+                model.mesh.addElementsByType(tag, 15, [i], [i])
+        elif plans and len(plans) == len(support["regions"]):
             model.mesh.generate(1)
-            free = {face for plan in plans.values() for face, sides in zip(plan.source_faces, plan.patches)
-                    if not sides}
+            free = {face for plan in plans.values() if not isinstance(plan, Layers)
+                    for face, sides in zip(plan.source_faces, plan.patches) if not sides}
             if free:
                 model.setVisibility([(2, tag) for tag in support["areas"] if tag not in free], 0)
                 gmsh.option.setNumber("Mesh.MeshOnlyVisible", 1)
@@ -402,7 +410,7 @@ def generate_linear(gmsh, request, preparation):
         quadratic = request.get("order", 1) == 2
         nodes, owners = _restore(model, source, norm, frame, support)
         if hybrid or simplex:
-            build_hybrid(model, nodes, owners, support, sizing, plans, dimension, simplex=simplex)
+            build_hybrid(gmsh, nodes, owners, support, sizing, plans, dimension, simplex=simplex)
             if simplex:
                 optimization["stage4"] = _stage4(model, controls, chart=(norm, frame, nodes))
                 product = support.pop("hybrid")

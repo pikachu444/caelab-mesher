@@ -17,7 +17,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+from tempfile import TemporaryDirectory
 import uuid
 
 
@@ -91,6 +93,18 @@ def _import_cad(gmsh, source):
     gmsh.model.add("caelab-cad")
     if source.suffix.lower() == ".xao":
         gmsh.open(str(source))
+    elif source.suffix.lower() in {".step", ".stp"}:
+        # OCC expects the exchange-file signature at byte zero. Keep the
+        # captured input (and thus its published hash) byte-for-byte intact.
+        with source.open("rb") as stream:
+            if stream.read(3) == b"\xef\xbb\xbf":
+                with TemporaryDirectory() as folder:
+                    exchange = Path(folder) / "exchange.step"
+                    with exchange.open("wb") as output:
+                        shutil.copyfileobj(stream, output)
+                    gmsh.model.occ.importShapes(str(exchange))
+            else:
+                gmsh.model.occ.importShapes(str(source))
     else:
         gmsh.model.occ.importShapes(str(source))
     gmsh.model.occ.synchronize()

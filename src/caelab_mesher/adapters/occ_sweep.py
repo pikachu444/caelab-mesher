@@ -12,6 +12,7 @@ from ..reconstruction.linear_quality import cell_measures, element_quality, swee
 from ..reconstruction.quad_recombination import recombine
 from ..reconstruction.sweep_topology import components, joint_assignment, product_candidates
 from .occ_carriers import _project, face_normals, transverse_pitch
+from .occ_layers import Layers, build_layers, layer_plan
 
 
 def _locks(support):
@@ -123,12 +124,21 @@ def plan_sweeps(model, support, sizing, rejected, *, simplex=False, curvature=No
     locked = _locks(support)
     support["smooth_edges"] = list(_smooth_edges(model, support))
     natural = {}
-    if ruling_caps and not simplex and not rejected:
-        model.mesh.generate(1)
-        natural = {e: len(model.mesh.getElementsByType(1, e)[0]) for e in lengths}
-        model.mesh.clear()
     selected = {}
     for group in components(support["regions"]):
+        if (not simplex and not any(str(tag) in rejected for tag in group)
+                and not support.get("applied_controls") and not sizing["h_min_rel"]):
+            layered = layer_plan(model, support, group)
+            if layered is not None:
+                plans.update(dict.fromkeys(group, layered))
+                for tag in group:
+                    selected[tag] = {"method": "layered", "bands": len(layered.levels)-1,
+                                     "caps": sorted(set(map(abs, support["regions"][tag])) & layered.caps.keys())}
+                continue
+        if ruling_caps and not simplex and not rejected and not natural:
+            model.mesh.generate(1)
+            natural = {e: len(model.mesh.getElementsByType(1, e)[0]) for e in lengths}
+            model.mesh.clear()
         options = {}
         for tag in group:
             shell = support["regions"][tag]
@@ -504,7 +514,8 @@ class _Charts:
             self.blocks[2, face] = {2: patch}
 
 
-def build_hybrid(model, nodes, owners, support, sizing, plans, dimension, *, simplex=False):
+def build_hybrid(gmsh, nodes, owners, support, sizing, plans, dimension, *, simplex=False):
+    model = gmsh.model
     charts = _Charts(model, support, sizing, nodes, owners)
     bisected = {}
     if simplex:
@@ -524,10 +535,13 @@ def build_hybrid(model, nodes, owners, support, sizing, plans, dimension, *, sim
             if group[0] not in plans:
                 continue
             try:
-                for tag in group:
-                    charts.sweep(tag, plans[tag])
-                    if simplex:
-                        charts.tetrahedralize(tag, bisected)
+                if isinstance(plans[group[0]], Layers):
+                    build_layers(gmsh, charts, group, plans[group[0]])
+                else:
+                    for tag in group:
+                        charts.sweep(tag, plans[tag])
+                        if simplex:
+                            charts.tetrahedralize(tag, bisected)
                 for face in sorted({abs(f) for tag in group for f in support["regions"][tag]}):
                     charts.check_skin(face)
             except (ValueError, RuntimeError) as exc:
