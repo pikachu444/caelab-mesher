@@ -1127,7 +1127,52 @@ triangles alone still left invalid tetrahedral links. The standalone
 field producer stays separate until it can preserve the prescribed skin
 and pass the full star checks. See the [measured limitations](benchmark-matrix-report.md).
 
-**Still open.** Single-band walls, maximal smooth groups and uniquely
+#### Coupled sweeps and stepped extrusions (#24)
+
+An interface must have the same role on both incident shells. Partition
+the product candidates at a conflicting face into two branches, one for
+caps and one for walls. The cheapest remaining rank in each region gives
+a lower bound on the aggregate score. Visit the best child first and keep
+the best feasible assignment found in 256 visits. Only a role-consistent
+assignment reaches the integer division solver. A conflict there branches
+on the first changed candidate. Exhaustion without a feasible assignment
+still releases the whole component.
+
+For automatic sizing, a second construction admits a common direction
+normal to parallel planar caps. Each ruling must be straight and parallel
+to that direction. Rims must lie in the station planes and consist of
+lines or circular arcs. Interior steps must have links on both sides or
+multiple loops. An isolated blind recess with a single terminal disk
+retains the general solid fill. An explicit minimum size, CAD controls,
+or a curve also used by another face component prevents an independent
+imprint. Simple four-sided stacks retain the tensor product search.
+
+1. Normalize by the CAD diameter and derive a planar basis from a projected
+   vertex chord and the cap normal. In a private model, imprint all rims
+   with [Gmsh OCC fragment](https://gmsh.info/doc/texinfo/gmsh.html#gmsh_002fmodel_002focc_002ffragment).
+   Its input map identifies every piece of every original curve. Crossing
+   a piece toggles membership of its incident caps in the planar dual.
+   Two paths to the same patch must give the same membership.
+2. Mesh the covered patches once. Limit the target edge spacing by
+   curvature and twice the patch area divided by perimeter. Use Delaunay
+   triangles and one conformal subdivision into quadrilaterals. Balance
+   axial spacing between the finest rim cap and the interior target with
+   their geometric mean.
+3. Pair successive cap crossings separately for each patch and original
+   region. A column node is identified by its planar node and layer.
+   Construct the original curve chains first, including periodic seams,
+   then real caps, lateral strips and finally the volumes. A virtual cut
+   inside a region has two opposite volume uses and no CAD face block.
+   The existing signed cell, face, projection and saved-mesh checks apply.
+
+Bound the overlay before the OCC operation at 512 input rims. Limit the
+patch count times station count to 8,192. The preliminary volume estimate,
+boundary work and expanded planar cell count times layer count each have
+a 500,000 work limit. These are conservative construction limits independent
+of the user-specified publication budget. A rejected proposal returns its
+component and reason to the existing fallback policy.
+
+**Still open.** Layered walls, maximal smooth groups and uniquely
 matched traces do not cover general polycubes, arbitrary partitions or
 unbounded assembly search. A sampled CAD check does not enclose all one-sided normal limits at
 a singular vertex, prove boundary injectivity, bound continuous Hausdorff

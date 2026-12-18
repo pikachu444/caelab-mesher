@@ -313,6 +313,35 @@ defaults when there are no entity caps, field sources or transverse targets.
 `tests/test_mesh_controls.py` checks the strict result and saved edge count
 and verifies that a complete set of transverse links still refines free edges.
 
+## Issue #24 – conformal stacked and stepped sweeps
+
+At `0954a92` the 12-region reproduction exhausted 256 product assignments
+on shared cap/wall conflicts. A split-cap product could also consume an
+interface before the adjoining product supplied its chart. A monolithic
+stepped shell had no single product map. The [layered sweep design](general-mesher-architecture.md#coupled-sweeps-and-stepped-extrusions-24)
+records the bounded search and the common planar subdivision. The worker
+also strips a UTF-8 BOM from a temporary STEP import copy while preserving
+the original asset and its hash.
+
+Gmsh 4.15.2, default sizing, linear `hex-dominant`, one CLI run each.
+All six external inputs produced only Hex8 volume elements and passed
+`reopen --verify-assets`. Times include the CLI and worker, excluding reopen.
+
+| Input | Regions | Shared faces | Hex8 | Min SJ | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1×1×3 | 3 | 2 | 972 | 1.000000 | 3.13 |
+| 2×2×1 | 4 | 4 | 324 | 1.000000 | 2.81 |
+| 2×2×2 | 8 | 12 | 648 | 1.000000 | 2.86 |
+| 2×2×3 | 12 | 20 | 972 | 1.000000 | 3.13 |
+| Stepped solid | 1 | 0 | 68,880 | 0.330840 | 26.88 |
+| Pre-split solid | 11 | 10 | 68,832 | 0.330840 | 24.78 |
+
+The two stepped cases had minimum Hex8 SICN 0.193849. Respectively 7 and
+22 face or region measurements missed the 0.45 median SICN target. These
+single runs establish regression coverage only. The synthetic cases in
+`tests/test_layered_sweep.py` generate their own CAD, including a rotated
+rib, bored cylindrical boss, stepped planar walls and a 32-region stack.
+
 ## 7. Known limitations
 
 GEN-03 [Track 1](commercial-and-academic-meshing-reference.md) adds independent

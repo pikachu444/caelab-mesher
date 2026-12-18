@@ -2,7 +2,6 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import combinations
-from heapq import heappop, heappush
 
 import numpy as np
 
@@ -262,33 +261,65 @@ def product_candidates(support, region):
 
 
 def joint_assignment(options, lengths, caps, prescribed, limit=256):
-    """Best-first traversal of the monotone Cartesian sum of intrinsic ranks."""
+    """Branch on a conflicting shared face, keeping the best intrinsic rank bound."""
     tags = sorted(options)
-    queue, seen = [], set()
+    roles = defaultdict(dict)
+    for slot, tag in enumerate(tags):
+        for i, plan in enumerate(options[tag]):
+            for face in plan.source_faces+plan.target_faces:
+                roles[face].setdefault(slot, set()).add(i)
+            for wall in plan.walls:
+                roles[wall.face].setdefault(slot, set())
+    shared = [uses for uses in roles.values() if len(uses) > 1]
 
-    def enqueue(indices):
-        if indices not in seen:
-            seen.add(indices)
-            scores = [options[tag][index].score for tag, index in zip(tags, indices)]
-            heappush(queue, (tuple(map(sum, zip(*scores))), indices))
+    def bound(domains):
+        indices = tuple(domain[0] for domain in domains)
+        scores = [options[tag][index].score for tag, index in zip(tags, indices)]
+        return tuple(map(sum, zip(*scores))), indices
 
-    enqueue((0,)*len(tags))
+    # Descend the cheapest branch first. Breadth-first enumeration can
+    # exhaust the budget on independent, equally ranked layer choices
+    # without ever reaching a feasible leaf. Keep the best certified leaf.
+    pending = [tuple(tuple(range(len(options[tag]))) for tag in tags)]
+    best = None
     reason = "Incompatible shared cap/wall roles"
     for _ in range(limit):
-        if not queue:
-            raise ValueError(reason)
-        _, indices = heappop(queue)
-        chosen = {tag: options[tag][index] for tag, index in zip(tags, indices)}
-        wall_faces = {wall.face for plan in chosen.values() for wall in plan.walls}
-        if not any(wall_faces.intersection(plan.source_faces+plan.target_faces) for plan in chosen.values()):
+        if not pending:
+            break
+        domains = pending.pop()
+        rank = bound(domains)
+        if best is not None and rank >= best[0]:
+            continue
+        _, indices = rank
+        conflict = next((uses for uses in shared
+                         if len({indices[s] in choices for s, choices in uses.items()}) > 1), None)
+        branches = []
+        if conflict:
+            for cap in (True, False):
+                branch = list(domains)
+                for slot, choices in conflict.items():
+                    branch[slot] = tuple(i for i in domains[slot] if (i in choices) == cap)
+                if all(branch):
+                    branches.append(tuple(branch))
+        else:
+            chosen = {tag: options[tag][index] for tag, index in zip(tags, indices)}
             try:
-                return chosen, divisions(chosen.values(), lengths, caps, prescribed)
+                best = rank, chosen, divisions(chosen.values(), lengths, caps, prescribed)
+                continue
             except ValueError as exc:
                 reason = str(exc)
-        for slot, tag in enumerate(tags):
-            if indices[slot]+1 < len(options[tag]):
-                enqueue(indices[:slot]+(indices[slot]+1,)+indices[slot+1:])
-    raise ValueError(f"Joint sweep search budget exhausted: {reason}")
+            # Roles agree but counts conflict. Partition the remaining
+            # assignments by the first changed region.
+            for slot, domain in enumerate(domains):
+                if len(domain) > 1:
+                    prefix = tuple((i,) for i in indices[:slot])
+                    branches.append(prefix+(domain[1:],)+domains[slot+1:])
+        pending.extend(sorted(branches, key=bound, reverse=True))
+    if best is not None:
+        return best[1:]
+    if pending:
+        reason = f"Joint sweep search budget exhausted: {reason}"
+    raise ValueError(reason)
 
 
 def divisions(plans, lengths, caps, prescribed):

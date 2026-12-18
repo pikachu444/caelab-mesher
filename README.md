@@ -138,6 +138,15 @@ Each shared face has a single mesh. If an interface cannot conform or a
 sweep fails certification, the worker can release the connected regions
 to tetrahedral fill. Both orders use this pyramid-free policy by default.
 
+For stepped extrusions, the worker looks for parallel caps and straight
+rulings in the CAD frame. It imprints the cap outlines on one plane,
+meshes that plane once and lifts the occupied patches through each height
+band. Adjacent solids share interface nodes. Cuts inside a single solid
+create no extra CAD regions. Look for `method = layered`, `bands` and
+`caps` in `summary.hybrid.products`. This path supports line and circular
+trims on planes and cylinders with automatic sizing. Explicit CAD controls
+or a minimum size retain the existing product and fallback paths.
+
 Read `summary.hybrid.region_strategies` and `fallback_reasons` by CAD tag.
 The strategy is a request. A valid all-tetrahedral result has
 `hex_volume_fraction = 0`. The fractions weight elements by integrated volume
