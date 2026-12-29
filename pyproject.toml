@@ -19,7 +19,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.26",
-    "gmsh>=4.13",
+    "gmsh>=4.13,<5",
     "scipy>=1.11",
     "filelock>=3.12",
 ]
