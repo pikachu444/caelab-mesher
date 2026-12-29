@@ -7,6 +7,13 @@ A standalone, geometry-bound finite element mesher for the CAELab toolchain. It 
 - **Backends**: [Gmsh](https://gmsh.info) (required) and [Netgen/NGSolve](https://ngsolve.org) (optional), plus optional Open CASCADE command-line tools
 - **Status**: Stage 2 clean extraction (CONS-02). See [docs/extraction-report.md](docs/extraction-report.md).
 
+## Licensing and Backend Obligations
+
+- `caelab-mesher` source code is licensed under the **Apache License, Version 2.0** (see `LICENSE`).
+- **Gmsh** (required backend) is licensed under **GPL-2.0-or-later** with an exception. When distributed together with Apache-2.0 code as a combined binary or bundle, the combined distributable work incorporating Gmsh is conveyed under **GPL-3.0** terms for the Gmsh-combined part.
+- For online binary distribution, distributors must provide access to the matching Corresponding Source (under **GPLv3 §6(d)**), e.g. for Gmsh `4.15.2`: `https://gmsh.info/src/gmsh-4.15.2-source.tgz`.
+- **Netgen/NGSolve** (optional backend) retains its own license terms (LGPL).
+
 ## Install
 
 ```bash
@@ -156,7 +163,12 @@ Arbitrary polycube decomposition and the full [release matrix](docs/general-mesh
 remain open. The include lists one section per present volume type. See
 `verification.calculix.types` in the report and `type` for a single section.
 
-## Fill an unsweepable solid with a hex core (GEN-08)
+## Fill an unsweepable solid with a hex core (GEN-08, experimental)
+
+> **Experimental, opt-in feature (disabled by default):** `allow_pyramids=True`
+> generates Pyramid5 transition elements (`C3D5` / `/PYRA5`) that are rejected
+> by default stock target solvers (including stock CalculiX 2.24). Keep
+> `allow_pyramids=False` for standard production meshing and solver compatibility.
 
 ```console
 caelab-mesher mesh solid.step -o mixed --strategy hex-dominant --allow-pyramids --msh-version 2.2
